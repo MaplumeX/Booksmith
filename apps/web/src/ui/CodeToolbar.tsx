@@ -1,25 +1,46 @@
-import { dirname, relativePath, type EpubArchive, type EpubPackage } from '@booksmith/core'
 import {
+  dirname,
+  FOOTNOTE_NUMBER_STYLES,
+  relativePath,
+  type EpubArchive,
+  type EpubPackage,
+  type FootnoteNumberStyle,
+  type UtilityClassKey,
+} from '@booksmith/core'
+import {
+  AlignCenter,
+  AlignJustify,
   AlignLeft,
+  AlignRight,
   Anchor,
+  Asterisk,
   Bold,
+  Code,
   Command,
+  Highlighter,
   ImagePlus,
   Italic,
   Link2,
   List,
   ListOrdered,
   Minus,
+  MoreHorizontal,
   Omega,
+  Pilcrow,
   Scissors,
   SeparatorHorizontal,
   Split,
+  Strikethrough,
+  Subscript,
+  Superscript,
+  Table2,
 } from 'lucide-react'
 import { Popover } from 'radix-ui'
 import { useEffect, useMemo, useState } from 'react'
 import type { CodeBlockTag, CodeInlineTag, CodeListTag } from '../editor/codeActions'
 import { formatShortcut } from '../editor/shortcuts'
 import { SPECIAL_CHAR_GROUPS } from '../editor/specialChars'
+import { ALIGN_CLASSES, INDENT_CLASSES, type ImageWidthClass } from '../editor/wysiwygDom'
 import { mediaTypeOf, type PreviewAssetResolver } from '../preview/render'
 import { basename } from '../state/bookStore'
 import { Button } from './Button'
@@ -39,9 +60,20 @@ interface CodeToolbarProps {
   onWrapBlock: (tag: CodeBlockTag) => void
   onWrapInline: (tag: CodeInlineTag) => void
   onWrapList: (tag: CodeListTag) => void
+  onInsertRuby?: (rtText: string) => boolean
+  onToggleUtilityClass?: (key: UtilityClassKey, label: string, exclusiveGroup?: readonly string[]) => void
+  onInsertSceneBreak?: () => void
+  onInsertPageBreak?: () => void
+  onInsertBasicTable?: () => void
   onInsertAnchorId: (id: string) => boolean
   onInsertLink: (href: string, label?: string) => boolean
-  onInsertImage: (relativeSrc: string, alt: string) => boolean
+  onInsertFootnote?: (bodyText: string, style: FootnoteNumberStyle) => boolean
+  onOpenRenumberFootnotes?: () => void
+  onInsertImage: (
+    relativeSrc: string,
+    alt: string,
+    options?: { withCaption?: boolean; caption?: string; widthClass?: ImageWidthClass | null },
+  ) => boolean
   onInsertHr: () => void
   onInsertChar: (char: string) => void
   onFormat: () => void
@@ -69,21 +101,37 @@ export function CodeToolbar({
   onWrapBlock,
   onWrapInline,
   onWrapList,
+  onInsertRuby,
+  onToggleUtilityClass,
+  onInsertSceneBreak,
+  onInsertPageBreak,
+  onInsertBasicTable,
   onInsertAnchorId,
   onInsertLink,
+  onInsertFootnote,
+  onOpenRenumberFootnotes,
   onInsertImage,
   onInsertHr,
   onInsertChar,
   onFormat,
   onOpenCommandPalette,
 }: CodeToolbarProps) {
-  const [openPopover, setOpenPopover] = useState<'anchor' | 'link' | 'image' | 'chars' | null>(null)
+  const [openPopover, setOpenPopover] = useState<
+    'anchor' | 'link' | 'footnote' | 'image' | 'chars' | 'more-inline' | 'layout' | null
+  >(null)
   const [anchorDraft, setAnchorDraft] = useState('')
   const [anchorError, setAnchorError] = useState<string | null>(null)
   const [linkHref, setLinkHref] = useState('')
   const [linkLabel, setLinkLabel] = useState('')
   const [linkError, setLinkError] = useState<string | null>(null)
+  const [footnoteBody, setFootnoteBody] = useState('')
+  const [footnoteStyle, setFootnoteStyle] = useState<FootnoteNumberStyle>('bracket')
+  const [footnoteError, setFootnoteError] = useState<string | null>(null)
   const [imageAlt, setImageAlt] = useState('')
+  const [imageWithCaption, setImageWithCaption] = useState(false)
+  const [imageCaption, setImageCaption] = useState('')
+  const [imageWidth, setImageWidth] = useState<ImageWidthClass | ''>('')
+  const [rubyDraft, setRubyDraft] = useState('')
   const [activeCharGroup, setActiveCharGroup] = useState(SPECIAL_CHAR_GROUPS[0]!.id)
 
   const bookImages = useMemo(() => {
@@ -187,6 +235,7 @@ export function CodeToolbar({
               <option value="h3">标题 3 &lt;h3&gt;</option>
               <option value="h4">标题 4 &lt;h4&gt;</option>
               <option value="blockquote">引用 &lt;blockquote&gt;</option>
+              <option value="pre">代码块 &lt;pre&gt;</option>
             </select>
 
             <button
@@ -207,6 +256,105 @@ export function CodeToolbar({
             >
               <Italic size={13} strokeWidth={1.9} aria-hidden="true" />
             </button>
+            <Popover.Root
+              open={openPopover === 'more-inline'}
+              onOpenChange={(open) => {
+                setOpenPopover(open ? 'more-inline' : null)
+                if (open) setRubyDraft('')
+              }}
+            >
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  className={`code-tool${openPopover === 'more-inline' ? ' on' : ''}`}
+                  aria-label="更多行内标签"
+                  title="代码 / 上标 / 下标 / 删除线 / 高亮 / 注音"
+                >
+                  <MoreHorizontal size={13} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Content className="code-popover" sideOffset={6} collisionPadding={12} align="start">
+                  <div className="popover-action-row">
+                    <button
+                      type="button"
+                      className="popover-chip-btn"
+                      onClick={() => {
+                        onWrapInline('code')
+                        setOpenPopover(null)
+                      }}
+                    >
+                      <Code size={13} aria-hidden="true" />
+                      <span>代码</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="popover-chip-btn"
+                      onClick={() => {
+                        onWrapInline('sup')
+                        setOpenPopover(null)
+                      }}
+                    >
+                      <Superscript size={13} aria-hidden="true" />
+                      <span>上标</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="popover-chip-btn"
+                      onClick={() => {
+                        onWrapInline('sub')
+                        setOpenPopover(null)
+                      }}
+                    >
+                      <Subscript size={13} aria-hidden="true" />
+                      <span>下标</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="popover-chip-btn"
+                      onClick={() => {
+                        onWrapInline('del')
+                        setOpenPopover(null)
+                      }}
+                    >
+                      <Strikethrough size={13} aria-hidden="true" />
+                      <span>删除线</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="popover-chip-btn"
+                      onClick={() => {
+                        onWrapInline('mark')
+                        setOpenPopover(null)
+                      }}
+                    >
+                      <Highlighter size={13} aria-hidden="true" />
+                      <span>高亮</span>
+                    </button>
+                  </div>
+                  {onInsertRuby ? (
+                    <form
+                      className="popover-inline-form"
+                      onSubmit={(event) => {
+                        event.preventDefault()
+                        if (onInsertRuby(rubyDraft)) setOpenPopover(null)
+                      }}
+                    >
+                      <input
+                        type="text"
+                        placeholder="拼音 / 假名注音 <ruby>"
+                        aria-label="注音文本"
+                        value={rubyDraft}
+                        onChange={(event) => setRubyDraft(event.target.value)}
+                      />
+                      <Button variant="secondary" size="sm" type="submit" disabled={!rubyDraft.trim()}>
+                        注音
+                      </Button>
+                    </form>
+                  ) : null}
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
             <button
               type="button"
               className="code-tool"
@@ -225,6 +373,144 @@ export function CodeToolbar({
             >
               <ListOrdered size={13} strokeWidth={1.8} aria-hidden="true" />
             </button>
+
+            {onToggleUtilityClass || onInsertSceneBreak || onInsertPageBreak || onInsertBasicTable ? (
+              <Popover.Root
+                open={openPopover === 'layout'}
+                onOpenChange={(open) => setOpenPopover(open ? 'layout' : null)}
+              >
+                <Popover.Trigger asChild>
+                  <button
+                    type="button"
+                    className={`code-tool${openPopover === 'layout' ? ' on' : ''}`}
+                    aria-label="对齐与段落排版"
+                    title="对齐、首行缩进、分节、分页与基础表格"
+                  >
+                    <AlignCenter size={13} strokeWidth={1.8} aria-hidden="true" />
+                  </button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="code-popover" sideOffset={6} collisionPadding={12} align="start">
+                    {onToggleUtilityClass ? (
+                      <>
+                        <div className="popover-section-label">段落对齐</div>
+                        <div className="popover-action-row">
+                          <button
+                            type="button"
+                            className="popover-chip-btn"
+                            onClick={() => {
+                              onToggleUtilityClass('align-left', '左对齐', ALIGN_CLASSES)
+                              setOpenPopover(null)
+                            }}
+                          >
+                            <AlignLeft size={13} aria-hidden="true" />
+                            <span>左对齐</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="popover-chip-btn"
+                            onClick={() => {
+                              onToggleUtilityClass('align-center', '居中对齐', ALIGN_CLASSES)
+                              setOpenPopover(null)
+                            }}
+                          >
+                            <AlignCenter size={13} aria-hidden="true" />
+                            <span>居中</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="popover-chip-btn"
+                            onClick={() => {
+                              onToggleUtilityClass('align-right', '右对齐', ALIGN_CLASSES)
+                              setOpenPopover(null)
+                            }}
+                          >
+                            <AlignRight size={13} aria-hidden="true" />
+                            <span>右对齐</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="popover-chip-btn"
+                            onClick={() => {
+                              onToggleUtilityClass('align-justify', '两端对齐', ALIGN_CLASSES)
+                              setOpenPopover(null)
+                            }}
+                          >
+                            <AlignJustify size={13} aria-hidden="true" />
+                            <span>两端</span>
+                          </button>
+                        </div>
+                        <div className="popover-section-label">缩进样式</div>
+                        <div className="popover-action-row">
+                          <button
+                            type="button"
+                            className="popover-chip-btn"
+                            onClick={() => {
+                              onToggleUtilityClass('noindent', '取消首行缩进', INDENT_CLASSES)
+                              setOpenPopover(null)
+                            }}
+                          >
+                            <Pilcrow size={13} aria-hidden="true" />
+                            <span>取消缩进</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="popover-chip-btn"
+                            onClick={() => {
+                              onToggleUtilityClass('hanging-indent', '悬挂缩进', INDENT_CLASSES)
+                              setOpenPopover(null)
+                            }}
+                          >
+                            <Pilcrow size={13} aria-hidden="true" />
+                            <span>悬挂缩进</span>
+                          </button>
+                        </div>
+                      </>
+                    ) : null}
+                    <div className="popover-section-label">结构与分页</div>
+                    <div className="popover-action-row">
+                      {onInsertSceneBreak ? (
+                        <button
+                          type="button"
+                          className="popover-chip-btn"
+                          onClick={() => {
+                            onInsertSceneBreak()
+                            setOpenPopover(null)
+                          }}
+                        >
+                          <span>场景分节 * * *</span>
+                        </button>
+                      ) : null}
+                      {onInsertPageBreak ? (
+                        <button
+                          type="button"
+                          className="popover-chip-btn"
+                          onClick={() => {
+                            onInsertPageBreak()
+                            setOpenPopover(null)
+                          }}
+                        >
+                          <span>强制分页</span>
+                        </button>
+                      ) : null}
+                      {onInsertBasicTable ? (
+                        <button
+                          type="button"
+                          className="popover-chip-btn"
+                          onClick={() => {
+                            onInsertBasicTable()
+                            setOpenPopover(null)
+                          }}
+                        >
+                          <Table2 size={13} aria-hidden="true" />
+                          <span>基础表格</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            ) : null}
 
             <span className="code-toolbar-sep" aria-hidden="true" />
 
@@ -360,11 +646,110 @@ export function CodeToolbar({
               </Popover.Portal>
             </Popover.Root>
 
+            {onInsertFootnote ? (
+              <Popover.Root
+                open={openPopover === 'footnote'}
+                onOpenChange={(open) => {
+                  setOpenPopover(open ? 'footnote' : null)
+                  if (open) {
+                    setFootnoteBody('')
+                    setFootnoteError(null)
+                  }
+                }}
+              >
+                <Popover.Trigger asChild>
+                  <button
+                    type="button"
+                    className={`code-tool${openPopover === 'footnote' ? ' on' : ''}`}
+                    aria-label="插入脚注"
+                    title="插入 EPUB 3 双向脚注并自动补齐 xmlns:epub"
+                  >
+                    <Asterisk size={13} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="code-popover" sideOffset={6} collisionPadding={12} align="start">
+                    <form
+                      className="code-popover-form"
+                      onSubmit={(event) => {
+                        event.preventDefault()
+                        if (!footnoteBody.trim()) {
+                          setFootnoteError('请输入脚注正文内容')
+                          return
+                        }
+                        if (!onInsertFootnote(footnoteBody.trim(), footnoteStyle)) {
+                          setFootnoteError('请将光标放在 <body> 正文区域后再插入脚注')
+                          return
+                        }
+                        setOpenPopover(null)
+                      }}
+                    >
+                      <label className="panel-field">
+                        <span>脚注正文</span>
+                        <input
+                          autoFocus
+                          type="text"
+                          placeholder="输入注释说明，将自动生成文末回跳"
+                          aria-invalid={footnoteError ? 'true' : undefined}
+                          value={footnoteBody}
+                          onChange={(event) => {
+                            setFootnoteBody(event.target.value)
+                            setFootnoteError(null)
+                          }}
+                        />
+                      </label>
+                      <label className="panel-field">
+                        <span>编号风格</span>
+                        <select
+                          aria-label="脚注编号风格"
+                          value={footnoteStyle}
+                          onChange={(event) => setFootnoteStyle(event.target.value as FootnoteNumberStyle)}
+                        >
+                          {FOOTNOTE_NUMBER_STYLES.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.example} {item.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {footnoteError ? <p className="code-popover-error">{footnoteError}</p> : null}
+                      <div className="code-popover-actions">
+                        {onOpenRenumberFootnotes ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            onClick={() => {
+                              setOpenPopover(null)
+                              onOpenRenumberFootnotes()
+                            }}
+                          >
+                            重排编号…
+                          </Button>
+                        ) : null}
+                        <Button variant="ghost" size="sm" type="button" onClick={() => setOpenPopover(null)}>
+                          取消
+                        </Button>
+                        <Button variant="primary" size="sm" type="submit">
+                          插入脚注
+                        </Button>
+                      </div>
+                    </form>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            ) : null}
+
             <Popover.Root
               open={openPopover === 'image'}
               onOpenChange={(open) => {
                 setOpenPopover(open ? 'image' : null)
-                if (open) setImageAlt('')
+                if (open) {
+                  setImageAlt('')
+                  setImageWithCaption(false)
+                  setImageCaption('')
+                  setImageWidth('')
+                }
               }}
             >
               <Popover.Trigger asChild>
@@ -372,7 +757,7 @@ export function CodeToolbar({
                   type="button"
                   className={`code-tool${openPopover === 'image' ? ' on' : ''}`}
                   aria-label="插入书内图片"
-                  title="插入书内图片 <img>"
+                  title="插入书内图片 <img> 或带图注 <figure>"
                 >
                   <ImagePlus size={13} strokeWidth={1.8} aria-hidden="true" />
                 </button>
@@ -392,6 +777,40 @@ export function CodeToolbar({
                           onChange={(event) => setImageAlt(event.target.value)}
                         />
                       </label>
+                      <div className="image-popover-options">
+                        <label className="image-caption-toggle">
+                          <input
+                            type="checkbox"
+                            checked={imageWithCaption}
+                            onChange={(event) => setImageWithCaption(event.target.checked)}
+                          />
+                          <span>带图注 &lt;figure&gt;</span>
+                        </label>
+                        {imageWithCaption ? (
+                          <select
+                            aria-label="图片宽度预设"
+                            value={imageWidth}
+                            onChange={(event) => setImageWidth(event.target.value as ImageWidthClass | '')}
+                          >
+                            <option value="">原始宽度</option>
+                            <option value="img-w100">通栏 100%</option>
+                            <option value="img-w80">居中 80%</option>
+                            <option value="img-w60">居中 60%</option>
+                            <option value="img-w40">居中 40%</option>
+                          </select>
+                        ) : null}
+                      </div>
+                      {imageWithCaption ? (
+                        <label className="panel-field">
+                          <span>图注文字（figcaption）</span>
+                          <input
+                            type="text"
+                            placeholder="例如 图 1-1 示意图"
+                            value={imageCaption}
+                            onChange={(event) => setImageCaption(event.target.value)}
+                          />
+                        </label>
+                      ) : null}
                       <div className="wysiwyg-image-grid">
                         {bookImages.map((item) => (
                           <button
@@ -401,7 +820,17 @@ export function CodeToolbar({
                             title={item.relativeHref}
                             onClick={() => {
                               const alt = imageAlt.trim() || basename(item.path).replace(/\.[^.]+$/, '')
-                              onInsertImage(item.relativeHref, alt)
+                              onInsertImage(
+                                item.relativeHref,
+                                alt,
+                                imageWithCaption
+                                  ? {
+                                      withCaption: true,
+                                      caption: imageCaption.trim() || alt,
+                                      widthClass: imageWidth || null,
+                                    }
+                                  : undefined,
+                              )
                               setOpenPopover(null)
                             }}
                           >

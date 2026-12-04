@@ -82,3 +82,29 @@ export function matchHeadingShortcut(
   if (codeMatch?.[1]) return DIGIT_TO_HEADING_TAG[codeMatch[1]] ?? null
   return DIGIT_TO_HEADING_TAG[event.key] ?? null
 }
+
+export type AlignShortcutKey = 'align-left' | 'align-center' | 'align-right' | 'align-justify'
+
+export const ALIGN_SHORTCUTS: ReadonlyArray<{
+  key: AlignShortcutKey
+  spec: string
+  label: string
+}> = [
+  { key: 'align-left', spec: 'Mod+Shift+L', label: '左对齐' },
+  { key: 'align-center', spec: 'Mod+Shift+E', label: '居中对齐' },
+  { key: 'align-right', spec: 'Mod+Shift+R', label: '右对齐' },
+  { key: 'align-justify', spec: 'Mod+Shift+J', label: '两端对齐' },
+]
+
+export function matchAlignShortcut(
+  event: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'key' | 'code'>,
+): AlignShortcutKey | null {
+  const mod = event.metaKey || event.ctrlKey
+  if (!mod || !event.shiftKey || event.altKey) return null
+  const k = event.key.toLowerCase()
+  if (k === 'l' || event.code === 'KeyL') return 'align-left'
+  if (k === 'e' || event.code === 'KeyE') return 'align-center'
+  if (k === 'r' || event.code === 'KeyR') return 'align-right'
+  if (k === 'j' || event.code === 'KeyJ') return 'align-justify'
+  return null
+}

@@ -1,4 +1,5 @@
 import { detectDominantEol } from './chapterSplit'
+import { getCssPreset, type CssPresetId } from './cssStyles'
 import { removeManifestEntry } from './opfEdit'
 import { addManifestItem } from './opfWrite'
 import { dirname, relativePath, resolvePath, splitFragment } from './path'
@@ -223,6 +224,7 @@ export function createBlankStylesheet(args: {
   archive: EpubArchive
   filename?: string
   content?: string
+  preset?: CssPresetId
   codec: XmlCodec
 }): CreateStylesheetResult {
   const { files, pkg, archive, codec } = args
@@ -230,6 +232,7 @@ export function createBlankStylesheet(args: {
   const occupied = new Set<string>(archive.entries.keys())
   for (const key of files.keys()) occupied.add(key)
 
+  const presetDef = args.preset && args.preset !== 'blank' ? getCssPreset(args.preset) : null
   let name = args.filename?.trim() || nextStylesheetFilename(dir, occupied)
   if (name.includes('/') || name.includes('\\') || name.includes('..')) {
     throw new Error('样式表文件名不能包含路径分隔符。')
@@ -244,7 +247,7 @@ export function createBlankStylesheet(args: {
   const opfDir = dirname(pkg.opfPath)
   const stem = name.replace(/\.css$/i, '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'style'
   const id = /^[a-zA-Z_]/.test(stem) ? stem : `css_${stem}`
-  const cssContent = args.content ?? `/* ${name} */\n`
+  const cssContent = args.content ?? (presetDef ? presetDef.css : `/* ${name} */\n`)
 
   const nextOpf = addManifestItem(
     files.get(pkg.opfPath) ?? '',

@@ -50,3 +50,4 @@ Status: implemented
 - XHTML 格式化器通过“将含非空白文本或行内子节点的块视为行内流整体输出”避免破坏中英文词间空格与行内标签紧邻语义；若某块内部手工书写了跨行混排，格式化仅调整外层缩进而不强行拆合该块内部行内流。
 - `CodePane` 挂载 Radix `ContextMenu` 会接管画布右键菜单，剪贴板操作仍可通过键盘快捷键（`Mod+C` / `Mod+V` / `Mod+X`）正常完成。
 - 所有新增交互的快捷键文案须统一经由 [shortcuts.ts](../../../../apps/web/src/editor/shortcuts.ts) 的 `formatShortcut` 生成，禁止在 UI 组件中硬编码 `⌘`、`⌥` 或 `Ctrl/Cmd`。
+- 后续扩展：[编辑器排版增强与 CSS Class 样式工作流](2026-12-04-editor-typesetting-and-style-workflow.md) 在本记录之上新增 `htmlLanguage` EPUB 感知自动补全（`class`/`href`/`src`）、代码模式排版与基础表格骨架原语以及语义工具类自动落盘。

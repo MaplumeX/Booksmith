@@ -81,6 +81,26 @@ export {
   updateChaptersStylesheets,
 } from './stylesheets'
 export {
+  CSS_PRESETS,
+  UTILITY_CLASS_RULES,
+  appendFontFaceToStylesheet,
+  buildFontFaceRule,
+  defaultFontFamilyName,
+  ensureUtilityClasses,
+  extractCssClasses,
+  getCssPreset,
+  isCssPresetId,
+  listBookFontPaths,
+} from './cssStyles'
+export type {
+  CssClassInfo,
+  CssPresetDefinition,
+  CssPresetId,
+  FontFaceOptions,
+  UtilityClassKey,
+  UtilityClassSpec,
+} from './cssStyles'
+export {
   computeBatchSpineMove,
   deleteFilesInBook,
   getBatchSpineMoveCapability,
@@ -108,6 +128,28 @@ export type {
   UnusedResourceCategory,
   UpdateChaptersStylesheetsOptions,
 } from './stylesheets'
+export {
+  EPUB_OPS_NS,
+  FOOTNOTE_NUMBER_STYLES,
+  ensureEpubNamespace,
+  formatFootnoteLabel,
+  insertFootnoteAtOffset,
+  isFootnoteNumberStyle,
+  removeFootnoteReference,
+  renumberBookFootnotes,
+  renumberChapterFootnotes,
+  scanChapterFootnotes,
+  updateFootnoteBody,
+} from './footnotes'
+export type {
+  FootnoteNumberStyle,
+  InsertFootnoteOptions,
+  InsertFootnoteResult,
+  RemoveFootnoteOptions,
+  RenumberBookFootnotesResult,
+  RenumberChapterResult,
+  ScannedFootnote,
+} from './footnotes'
 export { formatCss, formatXhtml } from './formatCode'
 export { createEmptyEpub } from './create'
 export type { NewBookOptions } from './create'

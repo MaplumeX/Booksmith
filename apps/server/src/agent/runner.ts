@@ -764,6 +764,8 @@ function summarizeArgs(name: AgentToolName, args: Record<string, unknown>): stri
     }
     case 'inspect_image':
       return String(args.path ?? '')
+    case 'inspect_styles':
+      return String(args.chapterPath ?? args.stylesheetPath ?? '全书样式表与字体')
     case 'edit_file': {
       const count = Array.isArray(args.edits) && args.edits.length > 0 ? `（${args.edits.length} 处）` : ''
       return `${String(args.path ?? '')}${count}`
@@ -815,8 +817,16 @@ function summarizeArgs(name: AgentToolName, args: Record<string, unknown>): stri
       return `合并 ${Array.isArray(args.paths) ? args.paths.length : 0} 个章节`
     case 'link_stylesheets':
       return `为 ${Array.isArray(args.chapterPaths) ? args.chapterPaths.length : 0} 个章节更新样式表`
-    case 'create_stylesheet':
-      return String(args.filename ?? '新建样式表')
+    case 'create_stylesheet': {
+      const name = String(args.filename ?? '新建样式表')
+      return typeof args.preset === 'string' && args.preset !== 'blank' ? `${name}（${args.preset}）` : name
+    }
+    case 'add_font_face':
+      return `${String(args.fontPath ?? '')} → ${String(args.stylesheetPath ?? '')}`
+    case 'insert_footnote':
+      return `${String(args.path ?? '')}（插入脚注）`
+    case 'renumber_footnotes':
+      return args.path ? `重排 ${String(args.path)} 脚注` : '重排全书脚注编号'
     case 'cleanup_unused_resources':
       return args.dryRun === true ? '扫描未引用资源' : '清理未引用资源'
   }
@@ -862,6 +872,8 @@ function summarizeResult(name: AgentToolName, ok: boolean, data: unknown, error?
       const refs = Array.isArray(record.referencedBy) ? record.referencedBy.length : 0
       return `${dims}，被引用 ${refs} 处`
     }
+    case 'inspect_styles':
+      return `${record.stylesheetCount ?? 0} 份样式表、${record.totalClassCount ?? 0} 个类`
     case 'edit_file':
       return `已替换 ${record.replacements ?? 1} 处`
     case 'replace_in_book': {
@@ -907,6 +919,16 @@ function summarizeResult(name: AgentToolName, ok: boolean, data: unknown, error?
     }
     case 'create_stylesheet':
       return `已暂存新建 ${String(record.path ?? '')}`
+    case 'add_font_face':
+      return record.added === false
+        ? `样式表已包含 ${String(record.fontFamily ?? '该字体')} 声明`
+        : `已写入 @font-face（${String(record.fontFamily ?? '')}）`
+    case 'insert_footnote':
+      return `已插入脚注 ${String(record.label ?? '')}（#${String(record.defId ?? '')}）`
+    case 'renumber_footnotes': {
+      const changed = Array.isArray(record.changedPaths) ? record.changedPaths.length : 0
+      return `已重排 ${record.totalFootnotes ?? 0} 条脚注（更新 ${changed} 章）`
+    }
     case 'cleanup_unused_resources': {
       const removed = Array.isArray(record.removedPaths) ? record.removedPaths.length : 0
       return removed > 0
@@ -1277,6 +1299,14 @@ function buildSdkTools(
         return { type: 'json', value: toJsonValue(output) as any }
       },
     }),
+    inspect_styles: tool({
+      description: '查看全书或指定章节/样式表的 CSS 类名、规则摘要、章节样式表关联及已导入字体文件。排版前建议先调用以复用书内既有 class。',
+      inputSchema: z.object({
+        chapterPath: z.string().optional().describe('可选：仅查看指定章节的样式表关联'),
+        stylesheetPath: z.string().optional().describe('可选：仅扫描指定 CSS 文件的类名'),
+      }),
+      execute: async (input, options) => run('inspect_styles', input, options?.toolCallId),
+    }),
     edit_file: tool({
       description:
         '对已有文本文件执行精确片段替换并即时校验 XML 良构性，返回改动行号。支持单次传入 edits 数组原子执行多处编辑。',
@@ -1481,13 +1511,58 @@ function buildSdkTools(
       execute: async (input, options) => run('link_stylesheets', input, options?.toolCallId),
     }),
     create_stylesheet: tool({
-      description: '新建空白或带初始内容的 CSS 样式表并注册到 OPF manifest，可选同时关联到指定章节。',
+      description: '新建空白、预设模板或自定义内容的 CSS 样式表并注册到 OPF manifest，可选同时关联到指定章节。',
       inputSchema: z.object({
         filename: z.string().optional().describe('可选文件名，如 custom.css'),
-        content: z.string().optional().describe('可选初始 CSS 内容'),
+        preset: z
+          .enum(['blank', 'modern-zh', 'academic', 'classic-en', 'vertical-zh'])
+          .optional()
+          .describe('可选出版级预设模板（blank / modern-zh / academic / classic-en / vertical-zh）'),
+        content: z.string().optional().describe('可选初始 CSS 内容（提供时优先于 preset）'),
         linkToChapters: z.array(z.string()).optional().describe('可选：创建后自动关联到这些章节'),
       }),
       execute: async (input, options) => run('create_stylesheet', input, options?.toolCallId),
+    }),
+    add_font_face: tool({
+      description: '为书内已导入字体文件生成规范 @font-face 声明并幂等追加到指定 CSS 样式表。',
+      inputSchema: z.object({
+        stylesheetPath: z.string().min(1).describe('目标 CSS 样式表路径'),
+        fontPath: z.string().min(1).describe('书内字体文件路径（如 EPUB/fonts/song.woff2）'),
+        fontFamily: z.string().optional().describe('可选 font-family 名称，留空则由文件名推导'),
+        fontWeight: z.string().optional().describe('可选字重，默认 normal'),
+        fontStyle: z.string().optional().describe('可选字形，默认 normal'),
+      }),
+      execute: async (input, options) => run('add_font_face', input, options?.toolCallId),
+    }),
+    insert_footnote: tool({
+      description:
+        '在指定章节的锚文本之后（afterText）或行末（line）插入规范 EPUB 3 双向脚注，自动补全 xmlns:epub 命名空间并写入章末 <section epub:type="footnotes">。',
+      inputSchema: z.object({
+        path: z.string().min(1).describe('目标章节 XHTML 路径'),
+        afterText: z.string().min(1).optional().describe('唯一匹配的原文片段，在其后插入脚注上标'),
+        line: z.number().int().min(1).optional().describe('按 1-based 行号在该行闭合标签前插入脚注上标'),
+        bodyText: z.string().min(1).describe('脚注正文内容'),
+        style: z
+          .enum(['bracket', 'plain', 'circled', 'asterisk'])
+          .optional()
+          .describe('编号风格：bracket([1]) / plain(1) / circled(①) / asterisk(*)，默认 bracket'),
+      }),
+      execute: async (input, options) => run('insert_footnote', input, options?.toolCallId),
+    }),
+    renumber_footnotes: tool({
+      description: '对单章或全书脚注按阅读顺序重新编号，同步更新内联上标、id/href 与章末回跳链接。',
+      inputSchema: z.object({
+        path: z.string().optional().describe('可选：仅重排指定章节；留空则重排全书'),
+        style: z
+          .enum(['bracket', 'plain', 'circled', 'asterisk'])
+          .optional()
+          .describe('编号风格：bracket([1]) / plain(1) / circled(①) / asterisk(*)，默认 bracket'),
+        scope: z
+          .enum(['book', 'per-chapter'])
+          .optional()
+          .describe('全书重排时：book 全书连续编号（默认），per-chapter 每章从 1 起算'),
+      }),
+      execute: async (input, options) => run('renumber_footnotes', input, options?.toolCallId),
     }),
     cleanup_unused_resources: tool({
       description:

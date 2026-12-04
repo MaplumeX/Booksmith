@@ -1,11 +1,13 @@
 import { dirname, resolvePath, SPLIT_MARKER_HTML, splitFragment } from '@booksmith/core'
 import { isolateHistory } from '@codemirror/commands'
+import { htmlLanguage } from '@codemirror/lang-html'
 import { Annotation, Compartment, EditorState, Prec } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { search, searchKeymap } from '@codemirror/search'
 import { basicSetup } from 'codemirror'
 import { useCallback, useEffect, useRef } from 'react'
 import type { CodeEditResult } from '../editor/codeActions'
+import { createEpubCompletionSource, type EpubCompletionData } from '../editor/epubCompletion'
 import { mapLfOffsetToSource, normalizeEol, restoreEol } from '../editor/eol'
 import { languageFor } from '../editor/languages'
 import { HEADING_SHORTCUTS, type HeadingShortcutTag } from '../editor/shortcuts'
@@ -45,6 +47,7 @@ interface CodePaneProps {
   onInsertSplitMarker?: () => void
   onFormatDocument?: () => void
   onWrapBlock?: (tag: HeadingShortcutTag) => void
+  completionData?: EpubCompletionData | null
   contextMenuItems?: ContextMenuEntry[]
   handleRef?: React.MutableRefObject<CodePaneHandle | null>
   visible?: boolean
@@ -91,6 +94,7 @@ export function CodePane({
   onInsertSplitMarker,
   onFormatDocument,
   onWrapBlock,
+  completionData,
   contextMenuItems,
   handleRef,
   visible = true,
@@ -117,6 +121,7 @@ export function CodePane({
   const onInsertSplitMarkerRef = useRef(onInsertSplitMarker)
   const onFormatDocumentRef = useRef(onFormatDocument)
   const onWrapBlockRef = useRef(onWrapBlock)
+  const completionDataRef = useRef<EpubCompletionData | null>(completionData ?? null)
   const latest = useRef({ path, content })
   onChangeRef.current = onChange
   onNavigateRef.current = onNavigate
@@ -125,6 +130,7 @@ export function CodePane({
   onInsertSplitMarkerRef.current = onInsertSplitMarker
   onFormatDocumentRef.current = onFormatDocument
   onWrapBlockRef.current = onWrapBlock
+  completionDataRef.current = completionData ?? null
   latest.current = { path, content }
 
   const computeSourceOffset = useCallback((instance: EditorView): number => {
@@ -212,6 +218,9 @@ export function CodePane({
         extensions: [
           basicSetup,
           languageFor(forPath),
+          htmlLanguage.data.of({
+            autocomplete: createEpubCompletionSource(() => completionDataRef.current),
+          }),
           editorTheme,
           wrapCompartment.current.of(wordWrapRef.current ? EditorView.lineWrapping : []),
           search({ top: true }),

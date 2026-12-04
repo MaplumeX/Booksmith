@@ -4,6 +4,13 @@ import {
   splitChapterByHeadingLevelInBook,
   splitChapterInBook,
 } from './chapterSplit'
+import {
+  insertFootnoteAtOffset,
+  isFootnoteNumberStyle,
+  renumberBookFootnotes,
+  renumberChapterFootnotes,
+  type FootnoteNumberStyle,
+} from './footnotes'
 import { formatCss, formatXhtml } from './formatCode'
 import { lintBook } from './lint'
 import { readNavToc, writeNavToc } from './nav'
@@ -20,6 +27,13 @@ import {
 import { dirname, relativePath, resolvePath, splitFragment } from './path'
 import { collectReferences, rewriteReferences } from './references'
 import { buildSearchPattern } from './search'
+import {
+  appendFontFaceToStylesheet,
+  extractCssClasses,
+  isCssPresetId,
+  listBookFontPaths,
+  type CssPresetId,
+} from './cssStyles'
 import {
   createBlankStylesheet,
   deleteUnusedResourcesInBook,
@@ -81,6 +95,7 @@ export type AgentToolName =
   | 'list_anchors'
   | 'find_references'
   | 'inspect_image'
+  | 'inspect_styles'
   | 'edit_file'
   | 'replace_in_book'
   | 'write_file'
@@ -97,6 +112,9 @@ export type AgentToolName =
   | 'merge_chapters'
   | 'link_stylesheets'
   | 'create_stylesheet'
+  | 'add_font_face'
+  | 'insert_footnote'
+  | 'renumber_footnotes'
   | 'cleanup_unused_resources'
 
 export const AGENT_READ_ONLY_TOOL_NAMES: readonly AgentToolName[] = [
@@ -110,6 +128,7 @@ export const AGENT_READ_ONLY_TOOL_NAMES: readonly AgentToolName[] = [
   'list_anchors',
   'find_references',
   'inspect_image',
+  'inspect_styles',
 ] as const
 
 const READ_ONLY_TOOL_SET = new Set<string>(AGENT_READ_ONLY_TOOL_NAMES)
@@ -138,6 +157,9 @@ export const AGENT_TOOL_NAMES: readonly AgentToolName[] = [
   'merge_chapters',
   'link_stylesheets',
   'create_stylesheet',
+  'add_font_face',
+  'insert_footnote',
+  'renumber_footnotes',
   'cleanup_unused_resources',
 ] as const
 
@@ -1304,6 +1326,8 @@ export class AgentWorkspace {
         return this.toolFindReferences(args)
       case 'inspect_image':
         return this.toolInspectImage(args)
+      case 'inspect_styles':
+        return this.toolInspectStyles(args)
       case 'edit_file':
         return this.toolEditFile(args)
       case 'replace_in_book':
@@ -1336,6 +1360,12 @@ export class AgentWorkspace {
         return this.toolLinkStylesheets(args)
       case 'create_stylesheet':
         return this.toolCreateStylesheet(args)
+      case 'add_font_face':
+        return this.toolAddFontFace(args)
+      case 'insert_footnote':
+        return this.toolInsertFootnote(args)
+      case 'renumber_footnotes':
+        return this.toolRenumberFootnotes(args)
       case 'cleanup_unused_resources':
         return this.toolCleanupUnusedResources(args)
     }
@@ -3366,9 +3396,72 @@ export class AgentWorkspace {
     }
   }
 
+  private toolInspectStyles(args: Record<string, unknown>): AgentToolResult {
+    const chapterPath = typeof args.chapterPath === 'string' && args.chapterPath.trim() ? args.chapterPath.trim() : undefined
+    const stylesheetPath =
+      typeof args.stylesheetPath === 'string' && args.stylesheetPath.trim() ? args.stylesheetPath.trim() : undefined
+
+    if (chapterPath && !this.texts.has(chapterPath)) {
+      return { ok: false, error: `chapter not found: ${chapterPath}` }
+    }
+    if (stylesheetPath && !this.texts.has(stylesheetPath)) {
+      return { ok: false, error: `stylesheet not found: ${stylesheetPath}` }
+    }
+
+    const allStylesheets = listBookStylesheets(this.pkg, this.archive)
+    const targetStylesheets = stylesheetPath ? [stylesheetPath] : allStylesheets
+    const stylesheets = targetStylesheets.map((path) => {
+      const css = this.texts.get(path) ?? ''
+      const classes = extractCssClasses(css, path).map((entry) => ({
+        className: entry.className,
+        summary: entry.summary,
+        declarations: entry.declarations,
+      }))
+      return {
+        path,
+        classCount: classes.length,
+        classes,
+      }
+    })
+
+    const chapterTargets = chapterPath ? [chapterPath] : this.spinePaths()
+    const chapters = chapterTargets.map((path) => {
+      const xhtml = this.texts.get(path) ?? ''
+      return {
+        path,
+        linkedStylesheets: getLinkedStylesheets(xhtml, path),
+      }
+    })
+
+    const fonts = listBookFontPaths(this.pkg, this.archive)
+    const totalClassCount = stylesheets.reduce((acc, item) => acc + item.classCount, 0)
+
+    return {
+      ok: true,
+      data: {
+        stylesheetCount: stylesheets.length,
+        totalClassCount,
+        stylesheets,
+        fonts,
+        chapters,
+      },
+    }
+  }
+
   private toolCreateStylesheet(args: Record<string, unknown>): AgentToolResult {
     const filename = typeof args.filename === 'string' ? args.filename.trim() : undefined
     const content = typeof args.content === 'string' ? args.content : undefined
+    const rawPreset = typeof args.preset === 'string' && args.preset.trim() ? args.preset.trim() : undefined
+    let preset: CssPresetId | undefined
+    if (rawPreset !== undefined) {
+      if (!isCssPresetId(rawPreset)) {
+        return {
+          ok: false,
+          error: `invalid stylesheet preset: ${rawPreset} (expected blank | modern-zh | academic | classic-en | vertical-zh)`,
+        }
+      }
+      preset = rawPreset
+    }
     const linkToChapters = Array.isArray(args.linkToChapters)
       ? args.linkToChapters.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
       : []
@@ -3380,6 +3473,7 @@ export class AgentWorkspace {
         archive: this.archive,
         filename,
         content,
+        preset,
         codec: this.codec,
       })
       let nextFiles = created.files
@@ -3398,11 +3492,173 @@ export class AgentWorkspace {
         ok: true,
         data: {
           path: created.createdPath,
+          preset: preset ?? 'blank',
           linkedChapters,
         },
       }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  private toolAddFontFace(args: Record<string, unknown>): AgentToolResult {
+    const stylesheetPath = typeof args.stylesheetPath === 'string' ? args.stylesheetPath.trim() : ''
+    const fontPath = typeof args.fontPath === 'string' ? args.fontPath.trim() : ''
+    if (!stylesheetPath) return { ok: false, error: 'stylesheetPath is required' }
+    if (!fontPath) return { ok: false, error: 'fontPath is required' }
+
+    const currentCss = this.texts.get(stylesheetPath)
+    if (currentCss === undefined || !stylesheetPath.toLowerCase().endsWith('.css')) {
+      return { ok: false, error: `stylesheet not found: ${stylesheetPath}` }
+    }
+    if (!this.archive.entries.has(fontPath)) {
+      return { ok: false, error: `font file not found in archive: ${fontPath}` }
+    }
+
+    const result = appendFontFaceToStylesheet(currentCss, {
+      cssPath: stylesheetPath,
+      fontPath,
+      fontFamily: typeof args.fontFamily === 'string' ? args.fontFamily : undefined,
+      fontWeight: typeof args.fontWeight === 'string' ? args.fontWeight : undefined,
+      fontStyle: typeof args.fontStyle === 'string' ? args.fontStyle : undefined,
+    })
+    if (result.added) {
+      this.setTextEntry(stylesheetPath, result.css)
+    }
+
+    return {
+      ok: true,
+      data: {
+        stylesheetPath,
+        fontPath,
+        fontFamily: result.fontFamily,
+        relativeUrl: result.relativeUrl,
+        added: result.added,
+      },
+    }
+  }
+
+  private toolInsertFootnote(args: Record<string, unknown>): AgentToolResult {
+    const path = typeof args.path === 'string' ? args.path.trim() : ''
+    const bodyText = typeof args.bodyText === 'string' ? args.bodyText.trim() : ''
+    if (!path) return { ok: false, error: 'path is required' }
+    if (!bodyText) return { ok: false, error: 'bodyText is required' }
+
+    const xhtml = this.texts.get(path)
+    if (xhtml === undefined || !/\.(?:xhtml|html|htm)$/i.test(path)) {
+      return { ok: false, error: `chapter not found: ${path}` }
+    }
+
+    const rawStyle = typeof args.style === 'string' && args.style.trim() ? args.style.trim() : undefined
+    let style: FootnoteNumberStyle = 'bracket'
+    if (rawStyle !== undefined) {
+      if (!isFootnoteNumberStyle(rawStyle)) {
+        return { ok: false, error: `invalid footnote style: ${rawStyle} (expected bracket | plain | circled | asterisk)` }
+      }
+      style = rawStyle
+    }
+
+    let offset = -1
+    const afterText = typeof args.afterText === 'string' ? args.afterText : ''
+    const line = typeof args.line === 'number' && Number.isInteger(args.line) ? args.line : null
+
+    if (afterText) {
+      const first = xhtml.indexOf(afterText)
+      if (first < 0) return { ok: false, error: `afterText not found in ${path}` }
+      if (xhtml.indexOf(afterText, first + 1) >= 0) {
+        return { ok: false, error: `afterText matched multiple locations in ${path}; provide a more specific snippet` }
+      }
+      offset = first + afterText.length
+    } else if (line !== null && line >= 1) {
+      const lines = xhtml.split('\n')
+      if (line > lines.length) return { ok: false, error: `line ${line} out of range (1..${lines.length})` }
+      let lineStart = 0
+      for (let i = 0; i < line - 1; i += 1) {
+        lineStart += lines[i]!.length + 1
+      }
+      const lineStr = lines[line - 1]!
+      const closeMatch = /<\/(?:p|li|h[1-6]|div|blockquote)>\s*\r?$/i.exec(lineStr)
+      offset = closeMatch ? lineStart + closeMatch.index : lineStart + lineStr.replace(/\r$/, '').length
+    } else {
+      return { ok: false, error: 'provide either afterText or line to locate footnote insertion point' }
+    }
+
+    try {
+      const inserted = insertFootnoteAtOffset(xhtml, { offset, bodyText, style })
+      const xmlErr = this.checkXmlFn(inserted.xhtml)
+      if (xmlErr) return { ok: false, error: `footnote insertion produced invalid XML: ${xmlErr}` }
+      this.setTextEntry(path, inserted.xhtml)
+      return {
+        ok: true,
+        data: {
+          path,
+          refId: inserted.refId,
+          defId: inserted.defId,
+          label: inserted.label,
+          index: inserted.index,
+        },
+      }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  private toolRenumberFootnotes(args: Record<string, unknown>): AgentToolResult {
+    const path = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined
+    const rawStyle = typeof args.style === 'string' && args.style.trim() ? args.style.trim() : undefined
+    let style: FootnoteNumberStyle = 'bracket'
+    if (rawStyle !== undefined) {
+      if (!isFootnoteNumberStyle(rawStyle)) {
+        return { ok: false, error: `invalid footnote style: ${rawStyle} (expected bracket | plain | circled | asterisk)` }
+      }
+      style = rawStyle
+    }
+    const scope: 'book' | 'per-chapter' = args.scope === 'per-chapter' ? 'per-chapter' : 'book'
+
+    if (path) {
+      const xhtml = this.texts.get(path)
+      if (xhtml === undefined) return { ok: false, error: `chapter not found: ${path}` }
+      const res = renumberChapterFootnotes(xhtml, { style, chapterPath: path })
+      if (res.xhtml !== xhtml) {
+        const xmlErr = this.checkXmlFn(res.xhtml)
+        if (xmlErr) return { ok: false, error: `renumbering produced invalid XML: ${xmlErr}` }
+        this.setTextEntry(path, res.xhtml)
+      }
+      return {
+        ok: true,
+        data: {
+          changedPaths: res.xhtml !== xhtml ? [path] : [],
+          totalFootnotes: res.footnoteCount,
+          style,
+          scope: 'chapter',
+        },
+      }
+    }
+
+    const res = renumberBookFootnotes({
+      files: this.texts,
+      pkg: this.pkg,
+      archive: this.archive,
+      style,
+      scope,
+    })
+    for (const changed of res.changedPaths) {
+      const nextText = res.files.get(changed)
+      if (nextText !== undefined) {
+        const xmlErr = this.checkXmlFn(nextText)
+        if (xmlErr) return { ok: false, error: `renumbering produced invalid XML in ${changed}: ${xmlErr}` }
+        this.setTextEntry(changed, nextText)
+      }
+    }
+
+    return {
+      ok: true,
+      data: {
+        changedPaths: res.changedPaths,
+        totalFootnotes: res.totalFootnotes,
+        style,
+        scope,
+      },
     }
   }
 

@@ -18,6 +18,7 @@ export const AGENT_TOOL_LABELS: Record<AgentToolName, string> = {
   list_anchors: '列出文档锚点',
   find_references: '查询文件引用',
   inspect_image: '查看图片',
+  inspect_styles: '查看样式与字体',
   edit_file: '编辑文件',
   replace_in_book: '全书批量替换',
   write_file: '写入文件',
@@ -34,6 +35,9 @@ export const AGENT_TOOL_LABELS: Record<AgentToolName, string> = {
   merge_chapters: '合并章节',
   link_stylesheets: '关联样式表',
   create_stylesheet: '新建样式表',
+  add_font_face: '生成字体声明',
+  insert_footnote: '插入脚注',
+  renumber_footnotes: '重排脚注编号',
   cleanup_unused_resources: '清理未引用资源',
 }
 
