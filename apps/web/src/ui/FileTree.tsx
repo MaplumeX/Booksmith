@@ -13,6 +13,7 @@ import {
   Plus,
   Scissors,
   Trash2,
+  Type,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { formatShortcut } from '../editor/shortcuts'
@@ -43,6 +44,7 @@ interface FileTreeProps {
   onHistory: (path: string) => void
   onCreate: () => void
   onCreateStylesheet?: () => void
+  onCreateFontFace?: (fontPath: string) => void
   onDuplicate?: (path: string) => void
   onSplitAtMarkers?: (path: string) => void
   onMergeWithPrevious?: (path: string) => void
@@ -69,6 +71,7 @@ export function FileTree({
   onHistory,
   onCreate,
   onCreateStylesheet,
+  onCreateFontFace,
   onDuplicate,
   onSplitAtMarkers,
   onMergeWithPrevious,
@@ -620,6 +623,17 @@ export function FileTree({
                               label: '新建样式表',
                               icon: <FilePlus2 size={14} strokeWidth={1.6} />,
                               onSelect: onCreateStylesheet,
+                            },
+                          ]
+                        : []),
+                      ...(/\.(?:woff2|woff|otf|ttf)$/i.test(path) && onCreateFontFace
+                        ? [
+                            {
+                              id: 'font-face',
+                              label: '生成 @font-face 声明…',
+                              icon: <Type size={14} strokeWidth={1.6} />,
+                              opensDialog: true,
+                              onSelect: () => onCreateFontFace(path),
                             },
                           ]
                         : []),

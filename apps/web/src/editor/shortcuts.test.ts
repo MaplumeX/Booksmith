@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatShortcut, isMacPlatform, matchHeadingShortcut } from './shortcuts'
+import { formatShortcut, isMacPlatform, matchAlignShortcut, matchHeadingShortcut } from './shortcuts'
 
 describe('shortcuts', () => {
   it('detects macOS vs Windows/Linux from navigator metadata', () => {
@@ -54,6 +54,24 @@ describe('shortcuts', () => {
     ).toBeNull()
     expect(
       matchHeadingShortcut({ metaKey: true, ctrlKey: false, altKey: true, shiftKey: false, key: '5', code: 'Digit5' }),
+    ).toBeNull()
+  })
+
+  it('matches Mod+Shift+L/E/R/J alignment shortcuts', () => {
+    expect(
+      matchAlignShortcut({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, key: 'E', code: 'KeyE' }),
+    ).toBe('align-center')
+    expect(
+      matchAlignShortcut({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: true, key: 'l', code: 'KeyL' }),
+    ).toBe('align-left')
+    expect(
+      matchAlignShortcut({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, key: 'R', code: 'KeyR' }),
+    ).toBe('align-right')
+    expect(
+      matchAlignShortcut({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, key: 'J', code: 'KeyJ' }),
+    ).toBe('align-justify')
+    expect(
+      matchAlignShortcut({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'e', code: 'KeyE' }),
     ).toBeNull()
   })
 })

@@ -861,7 +861,7 @@ describe('agent REST & SSE routes', () => {
       .map((b) => JSON.parse(b.slice(6)) as Record<string, unknown>)
 
     expect(lastSeenModel).toBe('mock-reasoner')
-    expect(lastSeenToolCount).toBe(10)
+    expect(lastSeenToolCount).toBe(11)
     expect(lastSeenSystem).toContain('始终保留原文公式与学术引文。')
     expect(events1.some((e) => e.type === 'reasoning_delta')).toBe(true)
     const done1 = events1.find((e) => e.type === 'done') as { messageId: string }
@@ -901,7 +901,7 @@ describe('agent REST & SSE routes', () => {
     expect(retryDone.model).toBe('mock-retry-ok')
     expect(retryDone.approvalMode).toBe('auto')
     expect(lastSeenModel).toBe('mock-retry-ok')
-    expect(lastSeenToolCount).toBe(27)
+    expect(lastSeenToolCount).toBe(31)
 
     // Still only 2 messages (no duplicate user bubble) and thread remembers new model + approvalMode
     const afterRetry = (await (
@@ -1224,7 +1224,7 @@ describe('agent REST & SSE routes', () => {
     expect(uploadRes.status).toBe(201)
     const { book } = (await uploadRes.json()) as { book: { id: string; currentVersion: number } }
 
-    // Create a profile with an explicit small contextWindow (4096) so 80% (~3276) triggers predictably on Turn 3
+    // Create a profile with an explicit small contextWindow (4200) so 80% (3360) triggers predictably on Turn 3 (3400 >= 3360)
     const profileRes = await fetch(`${appUrl}/api/agent/profiles`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', cookie: cookieA },
@@ -1233,7 +1233,7 @@ describe('agent REST & SSE routes', () => {
         provider: 'openai-compatible',
         baseUrl: `${mockUrl}/v1`,
         model: 'mock-continuity',
-        contextWindow: 4096,
+        contextWindow: 4200,
         modelContextWindows: { 'mock-continuity': 8192 },
       }),
     })
@@ -1241,7 +1241,7 @@ describe('agent REST & SSE routes', () => {
     const { profile } = (await profileRes.json()) as {
       profile: { id: string; contextWindow: number | null; modelContextWindows: Record<string, number> }
     }
-    expect(profile.contextWindow).toBe(4096)
+    expect(profile.contextWindow).toBe(4200)
     expect(profile.modelContextWindows).toEqual({ 'mock-continuity': 8192 })
 
     const threadRes = await fetch(`${appUrl}/api/books/${book.id}/agent/threads`, {
@@ -1272,7 +1272,7 @@ describe('agent REST & SSE routes', () => {
     const t1Events = parseSse(await t1Res.text())
     const t1Done = t1Events.find((e) => e.type === 'done') as { messageId: string; usage?: { inputTokens: number; contextWindow: number } }
     expect(t1Done.messageId).toBeTruthy()
-    expect(t1Done.usage).toEqual({ inputTokens: 600, contextWindow: 4096 })
+    expect(t1Done.usage).toEqual({ inputTokens: 600, contextWindow: 4200 })
 
     // Turn 2: without applying Turn 1 proposal, ask to tweak the second sentence -> seeds Turn 1 pending proposal,
     // emits cumulative proposal covering BOTH edits, and marks Turn 1 proposal `superseded`!
@@ -1326,7 +1326,7 @@ describe('agent REST & SSE routes', () => {
     expect(revertRes.status).toBe(200)
     expect(((await revertRes.json()) as { message: { proposalStatus: string } }).message.proposalStatus).toBe('reverted')
 
-    // Turn 3: previousInputTokens=3400 >= 80% of 4096 (3276) -> triggers auto-compaction & persists summary on thread!
+    // Turn 3: previousInputTokens=3400 >= 80% of 4200 (3360) -> triggers auto-compaction & persists summary on thread!
     const t3Res = await fetch(`${appUrl}/api/books/${book.id}/agent/threads/${thread.id}/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', cookie: cookieA },
@@ -1358,7 +1358,7 @@ describe('agent REST & SSE routes', () => {
     expect(threadAfter.thread.compactionSummary).toContain('【持久化摘要】')
     expect(threadAfter.thread.compactedUpToMessageId).toBeTruthy()
     expect(threadAfter.thread.lastInputTokens).toBe(1100)
-    expect(threadAfter.thread.lastContextWindow).toBe(4096)
+    expect(threadAfter.thread.lastContextWindow).toBe(4200)
 
     const msg1 = threadAfter.messages.find((m) => m.id === t1Done.messageId)!
     expect(msg1.proposalStatus).toBe('superseded')

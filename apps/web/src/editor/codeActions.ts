@@ -5,8 +5,10 @@
  * See ADR 2026-11-21-code-productivity-and-command-palette.
  */
 
-export type CodeBlockTag = 'p' | 'h1' | 'h2' | 'h3' | 'h4' | 'blockquote'
-export type CodeInlineTag = 'strong' | 'em' | 'code' | 'sup' | 'sub'
+import { parseClassTokens, toggleClassInList, toggleExclusiveClassInList } from './wysiwygDom'
+
+export type CodeBlockTag = 'p' | 'h1' | 'h2' | 'h3' | 'h4' | 'blockquote' | 'pre'
+export type CodeInlineTag = 'strong' | 'em' | 'code' | 'sup' | 'sub' | 'del' | 'mark'
 export type CodeListTag = 'ul' | 'ol'
 
 export interface CodeEditResult {
@@ -82,6 +84,10 @@ export function wrapInlineTag(doc: string, from: number, to: number, tag: CodeIn
 export function wrapBlockTag(doc: string, from: number, to: number, tag: CodeBlockTag): CodeEditResult {
   if (from !== to) {
     const selected = doc.slice(from, to)
+    if (tag === 'pre') {
+      const insert = `<pre><code>${selected}</code></pre>`
+      return { from, to, insert, selection: { anchor: from + 11, head: from + 11 + selected.length } }
+    }
     if (tag !== 'blockquote') {
       const existing = /^<([a-z][a-z0-9]*)(\s[^>]*)?>([\s\S]*)<\/\1>$/i.exec(selected.trim())
       if (existing?.[1] && CONVERTIBLE_BLOCKS.has(existing[1].toLowerCase())) {
@@ -113,6 +119,10 @@ export function wrapBlockTag(doc: string, from: number, to: number, tag: CodeBlo
   const trimmed = line.trim()
 
   if (!trimmed) {
+    if (tag === 'pre') {
+      const insert = '<pre><code></code></pre>'
+      return { from, to, insert, selection: { anchor: from + 11 } }
+    }
     const insert = `<${tag}></${tag}>`
     return {
       from,
@@ -120,6 +130,13 @@ export function wrapBlockTag(doc: string, from: number, to: number, tag: CodeBlo
       insert,
       selection: { anchor: from + tag.length + 2 },
     }
+  }
+
+  if (tag === 'pre') {
+    const existing = /^<([a-z][a-z0-9]*)(\s[^>]*)?>([\s\S]*)<\/\1>$/i.exec(trimmed)
+    const inner = existing?.[3] ?? trimmed
+    const insert = `${indent}<pre><code>${inner}</code></pre>`
+    return { from: lineStart, to: lineEnd, insert, selection: { anchor: lineStart + insert.length } }
   }
 
   if (tag !== 'blockquote') {
@@ -262,4 +279,123 @@ export function insertRawText(_doc: string, from: number, to: number, text: stri
     insert: text,
     selection: { anchor: from + text.length },
   }
+}
+
+export function insertRubyTag(doc: string, from: number, to: number, rtText: string, baseFallback?: string): CodeEditResult | null {
+  const annotation = rtText.trim()
+  if (!annotation) return null
+  const selected = doc.slice(from, to)
+  const base = selected || escapeText(baseFallback?.trim() || '字')
+  const insert = `<ruby>${base}<rt>${escapeText(annotation)}</rt></ruby>`
+  return {
+    from,
+    to,
+    insert,
+    selection: { anchor: from + insert.length },
+  }
+}
+
+export function insertFigureImageTag(
+  _doc: string,
+  from: number,
+  to: number,
+  relativeSrc: string,
+  alt: string,
+  caption?: string,
+  widthClass?: string,
+): CodeEditResult | null {
+  const src = relativeSrc.trim()
+  if (!src) return null
+  const imgClass = widthClass ? ` class="${escapeAttr(widthClass)}"` : ''
+  const cap = escapeText(caption?.trim() || alt.trim() || '图注')
+  const insert = `<figure class="figure-block">\n  <img src="${escapeAttr(src)}" alt="${escapeAttr(alt.trim())}"${imgClass} />\n  <figcaption>${cap}</figcaption>\n</figure>`
+  return {
+    from,
+    to,
+    insert,
+    selection: { anchor: from + insert.length },
+  }
+}
+
+export function insertSceneBreakTag(_doc: string, from: number, to: number, symbol = '* * *'): CodeEditResult {
+  const insert = `<p class="scene-break">${escapeText(symbol)}</p>`
+  return { from, to, insert, selection: { anchor: from + insert.length } }
+}
+
+export function insertPageBreakTag(_doc: string, from: number, to: number): CodeEditResult {
+  const insert = '<div class="page-break"></div>'
+  return { from, to, insert, selection: { anchor: from + insert.length } }
+}
+
+export function insertBasicTableTag(_doc: string, from: number, to: number, rows = 3, cols = 3): CodeEditResult {
+  const safeRows = Math.max(2, Math.min(12, Math.round(rows)))
+  const safeCols = Math.max(1, Math.min(8, Math.round(cols)))
+  const headCells = Array.from({ length: safeCols }, (_, idx) => `      <th>列 ${idx + 1}</th>`).join('\n')
+  const bodyRows = Array.from({ length: safeRows - 1 }, (_, r) => {
+    const cells = Array.from({ length: safeCols }, (_, c) => `      <td>内容 ${r + 1}-${c + 1}</td>`).join('\n')
+    return `    <tr>\n${cells}\n    </tr>`
+  }).join('\n')
+  const insert = `<table>\n  <thead>\n    <tr>\n${headCells}\n    </tr>\n  </thead>\n  <tbody>\n${bodyRows}\n  </tbody>\n</table>`
+  return { from, to, insert, selection: { anchor: from + insert.length } }
+}
+
+/**
+ * Toggles or updates a CSS class on the current line's opening element tag (or wraps a selection
+ * in `<span class="...">` when no opening block tag exists on the line).
+ */
+export function toggleBlockClassInCode(
+  doc: string,
+  from: number,
+  to: number,
+  className: string,
+  exclusiveGroup?: readonly string[],
+): CodeEditResult | null {
+  const clean = className.trim()
+  if (!clean || !/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(clean)) return null
+
+  const lineStart = doc.lastIndexOf('\n', Math.max(0, from - 1)) + 1
+  const nextNewline = doc.indexOf('\n', from)
+  const lineEnd = nextNewline < 0 ? doc.length : nextNewline
+  const line = doc.slice(lineStart, lineEnd)
+  const openMatch = /^([ \t]*<([A-Za-z_][\w:.-]*))([^>]*?)(\/?>)/.exec(line)
+
+  if (openMatch && openMatch[1] && openMatch[2] && openMatch[4]) {
+    const prefix = openMatch[1]
+    const attrs = openMatch[3] ?? ''
+    const closing = openMatch[4]
+    const existingClass = /\s+class\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
+    const currentTokens = parseClassTokens(existingClass?.[1] ?? existingClass?.[2] ?? '')
+    const nextTokens = exclusiveGroup
+      ? toggleExclusiveClassInList(currentTokens, exclusiveGroup, clean)
+      : toggleClassInList(currentTokens, clean)
+
+    let nextAttrs: string
+    if (existingClass) {
+      nextAttrs =
+        nextTokens.length > 0
+          ? attrs.replace(/\s+class\s*=\s*(?:"[^"]*"|'[^']*')/i, ` class="${escapeAttr(nextTokens.join(' '))}"`)
+          : attrs.replace(/\s+class\s*=\s*(?:"[^"]*"|'[^']*')/i, '')
+    } else if (nextTokens.length > 0) {
+      nextAttrs = ` class="${escapeAttr(nextTokens.join(' '))}"${attrs}`
+    } else {
+      nextAttrs = attrs
+    }
+
+    const replacedTag = `${prefix}${nextAttrs}${closing}`
+    const tagEnd = lineStart + openMatch[0].length
+    return {
+      from: lineStart,
+      to: tagEnd,
+      insert: replacedTag,
+      selection: { anchor: lineStart + replacedTag.length },
+    }
+  }
+
+  if (from !== to) {
+    const selected = doc.slice(from, to)
+    const insert = `<span class="${escapeAttr(clean)}">${selected}</span>`
+    return { from, to, insert, selection: { anchor: from, head: from + insert.length } }
+  }
+
+  return null
 }

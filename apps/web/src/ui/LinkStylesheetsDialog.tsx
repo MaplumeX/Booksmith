@@ -1,5 +1,6 @@
+import { CSS_PRESETS, getCssPreset, type CssPresetId } from '@booksmith/core'
 import { FileCode2, Plus } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { basename } from '../state/bookStore'
 import { Button } from './Button'
 import { Dialog } from './Dialog'
@@ -13,7 +14,7 @@ interface LinkStylesheetsDialogProps {
   stylesheets: string[]
   linkedByChapter: Map<string, string[]>
   onApply: (delta: { add: string[]; remove: string[] }) => void
-  onCreateStylesheet: (filename?: string) => { path: string } | { error: string }
+  onCreateStylesheet: (filename?: string, preset?: CssPresetId) => { path: string } | { error: string }
 }
 
 /**
@@ -48,15 +49,19 @@ export function LinkStylesheetsDialog({
   const [states, setStates] = useState<Map<string, CheckState>>(initialStates)
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
+  const [preset, setPreset] = useState<CssPresetId>('modern-zh')
   const [createError, setCreateError] = useState<string | null>(null)
+  const wasOpen = useRef(false)
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpen.current) {
       setStates(new Map(initialStates))
       setCreating(false)
       setNewName('')
+      setPreset('modern-zh')
       setCreateError(null)
     }
+    wasOpen.current = open
   }, [open, initialStates])
 
   const toggle = (cssPath: string) => {
@@ -69,7 +74,7 @@ export function LinkStylesheetsDialog({
   }
 
   const handleCreate = () => {
-    const result = onCreateStylesheet(newName.trim() || undefined)
+    const result = onCreateStylesheet(newName.trim() || undefined, preset)
     if ('error' in result) {
       setCreateError(result.error)
       return
@@ -178,12 +183,27 @@ export function LinkStylesheetsDialog({
         {creating ? (
           <div className="stylesheets-create-box">
             <label className="panel-field">
+              <span>排版样式预设</span>
+              <select
+                className="stylesheets-preset-select"
+                value={preset}
+                onChange={(event) => setPreset(event.target.value as CssPresetId)}
+              >
+                {CSS_PRESETS.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}
+              </select>
+              <span className="stylesheets-preset-desc">{getCssPreset(preset).description}</span>
+            </label>
+            <label className="panel-field">
               <span>新样式表文件名（留空自动编号）</span>
               <div className="stylesheets-create-row">
                 <input
                   autoFocus
                   type="text"
-                  placeholder="例如 theme.css"
+                  placeholder={`例如 ${getCssPreset(preset).defaultFilename}`}
                   aria-invalid={createError ? 'true' : undefined}
                   value={newName}
                   onChange={(event) => {

@@ -4,6 +4,7 @@ import {
   AGENT_READ_ONLY_TOOL_NAMES,
   AGENT_TOOL_NAMES,
   AgentWorkspace,
+  addManifestItem,
   createEmptyEpub,
   diffProposalSnapshots,
   isReadOnlyAgentTool,
@@ -107,8 +108,9 @@ describe('AgentWorkspace read tools on real EPUB fixture', () => {
       'list_anchors',
       'find_references',
       'inspect_image',
+      'inspect_styles',
     ])
-    expect(AGENT_TOOL_NAMES).toHaveLength(27)
+    expect(AGENT_TOOL_NAMES).toHaveLength(31)
     for (const name of AGENT_READ_ONLY_TOOL_NAMES) {
       expect(AGENT_TOOL_NAMES).toContain(name)
       expect(isReadOnlyAgentTool(name)).toBe(true)
@@ -131,6 +133,9 @@ describe('AgentWorkspace read tools on real EPUB fixture', () => {
       'merge_chapters',
       'link_stylesheets',
       'create_stylesheet',
+      'add_font_face',
+      'insert_footnote',
+      'renumber_footnotes',
       'cleanup_unused_resources',
     ])
   })
@@ -1173,5 +1178,132 @@ describe('AgentWorkspace enhanced book-editing toolkit (batch, structure, ergono
 
     // Invalid path returns explicit error
     expect(ws.executeTool('scan_headings', { path: 'EPUB/text/missing.xhtml' }).ok).toBe(false)
+  })
+
+  it('supports inspect_styles, create_stylesheet with preset, and add_font_face', () => {
+    const codec = makeNodeCodec()
+    const { archive, pkg } = openEpub(createEmptyEpub({ title: '样式工具测试' }), codec.parse)
+    const opf = addManifestItem(
+      new TextDecoder().decode(archive.entries.get(pkg.opfPath)!),
+      { id: 'font_serif', href: 'fonts/NotoSerif.woff2', mediaType: 'font/woff2' },
+      codec,
+    )
+    archive.entries.set(pkg.opfPath, new TextEncoder().encode(opf))
+    archive.entries.set('EPUB/fonts/NotoSerif.woff2', new Uint8Array([1, 2, 3]))
+    archive.order.push('EPUB/fonts/NotoSerif.woff2')
+
+    const ws = AgentWorkspace.fromArchive(archive, { codec, checkXml: strictCheckXml, now: FIXED_NOW })
+
+    expect(isReadOnlyAgentTool('inspect_styles')).toBe(true)
+    expect(isReadOnlyAgentTool('add_font_face')).toBe(false)
+
+    // Create preset stylesheet & link to ch001
+    const created = ws.executeTool('create_stylesheet', {
+      filename: 'modern.css',
+      preset: 'modern-zh',
+      linkToChapters: ['EPUB/text/ch001.xhtml'],
+    })
+    expect(created.ok).toBe(true)
+    expect((created.data as { path: string; preset: string }).preset).toBe('modern-zh')
+    expect(ws.getText('EPUB/styles/modern.css')).toContain('.align-center')
+
+    // Invalid preset fails cleanly
+    expect(ws.executeTool('create_stylesheet', { preset: 'nonexistent' }).ok).toBe(false)
+
+    // inspect_styles returns extracted classes, chapter links, and fonts
+    const inspected = ws.executeTool('inspect_styles', { chapterPath: 'EPUB/text/ch001.xhtml' })
+    expect(inspected.ok).toBe(true)
+    const styleData = inspected.data as {
+      stylesheetCount: number
+      totalClassCount: number
+      fonts: string[]
+      stylesheets: Array<{ path: string; classes: Array<{ className: string }> }>
+      chapters: Array<{ path: string; linkedStylesheets: string[] }>
+    }
+    expect(styleData.stylesheetCount).toBe(2)
+    expect(styleData.fonts).toEqual(['EPUB/fonts/NotoSerif.woff2'])
+    expect(styleData.chapters[0]?.linkedStylesheets).toContain('EPUB/styles/modern.css')
+    expect(
+      styleData.stylesheets
+        .find((s) => s.path === 'EPUB/styles/modern.css')
+        ?.classes.some((c) => c.className === 'align-center'),
+    ).toBe(true)
+
+    // add_font_face appends @font-face idempotently
+    const added = ws.executeTool('add_font_face', {
+      stylesheetPath: 'EPUB/styles/modern.css',
+      fontPath: 'EPUB/fonts/NotoSerif.woff2',
+      fontFamily: '思源宋体',
+    })
+    expect(added.ok).toBe(true)
+    expect((added.data as { added: boolean }).added).toBe(true)
+    expect(ws.getText('EPUB/styles/modern.css')).toContain('font-family: "思源宋体";')
+
+    const dup = ws.executeTool('add_font_face', {
+      stylesheetPath: 'EPUB/styles/modern.css',
+      fontPath: 'EPUB/fonts/NotoSerif.woff2',
+      fontFamily: '思源宋体',
+    })
+    expect(dup.ok).toBe(true)
+    expect((dup.data as { added: boolean }).added).toBe(false)
+  })
+
+  it('supports insert_footnote (auto-adding xmlns:epub) and renumber_footnotes (chapter and book)', () => {
+    const ws = openEmptyWorkspace()
+    const ch1 = 'EPUB/text/ch001.xhtml'
+    // Empty book chapter initially has no xmlns:epub
+    expect(ws.getText(ch1)).not.toContain('xmlns:epub')
+
+    // Create a second chapter to test book-wide continuous renumbering
+    const ch2Res = ws.executeTool('create_chapter', {
+      title: '第二章',
+    })
+    expect(ch2Res.ok).toBe(true)
+    const ch2 = (ch2Res.data as { path: string }).path
+
+    // Insert via afterText in ch001 (default style: bracket)
+    const ins1 = ws.executeTool('insert_footnote', {
+      path: ch1,
+      afterText: '从这里开始写。',
+      bodyText: '第一条注释说明。',
+    })
+    expect(ins1.ok).toBe(true)
+    expect((ins1.data as { label: string }).label).toBe('[1]')
+    const ch1After = ws.getText(ch1)!
+    expect(ch1After).toContain('xmlns:epub="http://www.idpf.org/2007/ops"')
+    expect(ch1After).toContain('epub:type="noteref"')
+    expect(ch1After).toContain('epub:type="footnote"')
+    expect(ch1After).toContain('第一条注释说明。')
+
+    // Insert via line number in ch2
+    const ch2Lines = ws.getText(ch2)!.split('\n')
+    const pLine = ch2Lines.findIndex((l) => l.includes('<p>')) + 1
+    expect(pLine).toBeGreaterThan(0)
+    const ins2 = ws.executeTool('insert_footnote', {
+      path: ch2,
+      line: pLine,
+      bodyText: '第二章注释。',
+    })
+    expect(ins2.ok).toBe(true)
+
+    // Renumber whole book continuously with circled style
+    const renum = ws.executeTool('renumber_footnotes', {
+      scope: 'book',
+      style: 'circled',
+    })
+    expect(renum.ok).toBe(true)
+    const renumData = renum.data as { totalFootnotes: number; changedPaths: string[] }
+    expect(renumData.totalFootnotes).toBe(2)
+    expect(renumData.changedPaths).toEqual([ch1, ch2])
+    expect(ws.getText(ch1)).toContain('>①</a>')
+    expect(ws.getText(ch2)).toContain('>②</a>')
+
+    // Invalid style fails cleanly
+    expect(ws.executeTool('renumber_footnotes', { style: 'roman' }).ok).toBe(false)
+
+    // Proposal passes strict XML validation
+    const proposal = ws.buildProposal('fn-proposal')
+    expect(proposal).not.toBeNull()
+    expect(proposal!.validationIssues).toEqual([])
   })
 })

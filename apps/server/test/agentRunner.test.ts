@@ -1055,6 +1055,7 @@ describe('agent providers & runner with local mock LLM servers', () => {
       'get_metadata',
       'get_toc',
       'inspect_image',
+      'inspect_styles',
       'lint_book',
       'list_anchors',
       'list_files',

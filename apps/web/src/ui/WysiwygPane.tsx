@@ -1,48 +1,104 @@
 import {
   browserXmlParser,
   dirname,
+  FOOTNOTE_NUMBER_STYLES,
+  insertFootnoteAtOffset,
+  probeImageDimensions,
   relativePath,
+  removeFootnoteReference,
   resolvePath,
+  scanChapterFootnotes,
   SPLIT_MARKER_CLASS,
   splitFragment,
+  updateFootnoteBody,
+  type CssClassInfo,
   type EpubArchive,
   type EpubPackage,
+  type FootnoteNumberStyle,
+  type UtilityClassKey,
 } from '@booksmith/core'
 import {
   AlertCircle,
+  AlignCenter,
+  AlignJustify,
+  AlignLeft,
+  AlignRight,
+  ArrowDownToLine,
+  Asterisk,
   Bold,
+  Captions,
   Code,
   Code2,
   ExternalLink,
+  Highlighter,
   ImagePlus,
   Italic,
   Link2,
+  List,
+  ListOrdered,
+  Minus,
+  MoreHorizontal,
+  Omega,
+  Pilcrow,
+  Plus,
   Redo2,
+  RefreshCw,
   RemoveFormatting,
   Scissors,
   SeparatorHorizontal,
+  Strikethrough,
   Subscript,
   Superscript,
+  Tag,
   Trash2,
   Undo2,
   Unlink,
+  X,
 } from 'lucide-react'
+import { Popover } from 'radix-ui'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ALIGN_CLASSES,
+  IMAGE_WIDTH_CLASSES,
+  INDENT_CLASSES,
   applyLink,
   clearInlineFormatting,
   currentBlockTag,
+  currentListTag,
   findAncestor,
+  findFigureAncestor,
   findIslandAncestor,
+  getBlockClasses,
+  getFigureCaptionText,
+  getImageWidthClass,
+  indentListItem,
+  insertHorizontalRule,
   insertImageAtRange,
+  insertPageBreak,
+  insertRubyAnnotation,
+  insertSanitizedHtmlAtRange,
+  insertSceneBreak,
+  insertTextAtRange,
   isInlineActive,
+  outdentListItem,
   removeAnchor,
+  replaceImageSource,
   setBlockTag,
+  setImageCaption,
+  setImageWidthClass,
   splitHeadingOnEnter,
+  toggleBlockClass,
+  toggleBlockExclusiveClass,
   toggleInlineFormat,
+  toggleList,
+  type AlignClass,
   type BlockTag,
+  type ImageWidthClass,
+  type IndentClass,
   type InlineTag,
+  type ListTag,
 } from '../editor/wysiwygDom'
+import { INTERNAL_CLIPBOARD_MARKER, plainTextToHtml, sanitizePastedHtml } from '../editor/wysiwygPaste'
 import { checkXmlWellFormed, replaceBodyInXhtml, serializeEditableBody } from '../editor/wysiwygXhtml'
 import {
   decodeDataImageUri,
@@ -51,7 +107,9 @@ import {
   extractSingleImageAltFromHtml,
   shouldInterceptHtmlPasteWithFiles,
 } from '../editor/pastedImage'
-import { formatShortcut, matchHeadingShortcut } from '../editor/shortcuts'
+import { formatShortcut, matchAlignShortcut, matchHeadingShortcut } from '../editor/shortcuts'
+import { SPECIAL_CHAR_GROUPS } from '../editor/specialChars'
+import { formatBytes } from '../format'
 import { patchDocument, patchHead } from '../preview/patchDocument'
 import {
   adaptDocumentBodyInlineStyles,
@@ -69,6 +127,14 @@ import { Button } from './Button'
 
 export type WysiwygShortcut = 'save' | 'close-tab' | 'next-tab' | 'prev-tab' | 'search' | 'command-palette'
 
+export type WysiwygLayoutAction =
+  | { kind: 'align'; align: AlignClass }
+  | { kind: 'indent'; indent: IndentClass }
+  | { kind: 'scene-break' }
+  | { kind: 'page-break' }
+  | { kind: 'list'; list: ListTag }
+  | { kind: 'footnote' }
+
 export interface ImportedImageAsset {
   path: string
   bytes: Uint8Array
@@ -81,10 +147,15 @@ export interface WysiwygPaneProps {
   archive: EpubArchive
   pkg: EpubPackage
   resolveAsset?: PreviewAssetResolver
+  linkedClasses?: CssClassInfo[]
+  unlinkedClasses?: CssClassInfo[]
   externalVersion?: number
   revealFragment?: { path: string; fragment: string; key: number } | null
   flushRef?: React.MutableRefObject<(() => void) | null>
   blockActionRef?: React.MutableRefObject<((tag: BlockTag) => void) | null>
+  layoutActionRef?: React.MutableRefObject<((action: WysiwygLayoutAction) => void) | null>
+  onEnsureUtilityClasses?: (keys: UtilityClassKey[], actionLabel: string, onReady: () => void) => boolean
+  onOpenRenumberFootnotes?: () => void
   onChange: (value: string) => void
   onSwitchToCode: () => void
   onShortcut?: (action: WysiwygShortcut) => void
@@ -102,16 +173,39 @@ export interface WysiwygPaneProps {
 
 type SelectionContext =
   | { kind: 'link'; href: string; el: Element }
-  | { kind: 'image'; src: string; alt: string; el: HTMLImageElement }
+  | {
+      kind: 'footnote'
+      refId: string | null
+      defId: string
+      href: string
+      label: string
+      bodyText: string | null
+      editableInChapter: boolean
+      el: Element
+    }
+  | {
+      kind: 'image'
+      src: string
+      alt: string
+      widthClass: ImageWidthClass | null
+      hasFigure: boolean
+      caption: string
+      metaLabel: string | null
+      el: HTMLImageElement
+    }
   | { kind: 'island'; tag: string; el: Element }
 
 interface ActiveToolbarState {
   block: BlockTag | 'other'
+  list: ListTag | null
   strong: boolean
   em: boolean
   code: boolean
   sup: boolean
   sub: boolean
+  del: boolean
+  mark: boolean
+  classes: string[]
 }
 
 const SYNC_DEBOUNCE_MS = 300
@@ -139,11 +233,15 @@ function resolveDropRange(doc: Document, x: number, y: number): Range | null {
 
 const DEFAULT_TOOLBAR: ActiveToolbarState = {
   block: 'p',
+  list: null,
   strong: false,
   em: false,
   code: false,
   sup: false,
   sub: false,
+  del: false,
+  mark: false,
+  classes: [],
 }
 
 function resolveInBookLink(fromPath: string, rawHref: string): { path: string; fragment: string } | null {
@@ -187,10 +285,15 @@ export function WysiwygPane({
   archive,
   pkg,
   resolveAsset,
+  linkedClasses = [],
+  unlinkedClasses = [],
   externalVersion = 0,
   revealFragment,
   flushRef,
   blockActionRef,
+  layoutActionRef,
+  onEnsureUtilityClasses,
+  onOpenRenumberFootnotes,
   onChange,
   onSwitchToCode,
   onShortcut,
@@ -210,16 +313,34 @@ export function WysiwygPane({
   const [canRedo, setCanRedo] = useState(false)
   const [context, setContext] = useState<SelectionContext | null>(null)
   const [imageAltDraft, setImageAltDraft] = useState('')
-  const [popover, setPopover] = useState<'link' | 'image' | null>(null)
+  const [captionDraft, setCaptionDraft] = useState('')
+  const [captionPopoverOpen, setCaptionPopoverOpen] = useState(false)
+  const [popover, setPopover] = useState<'link' | 'image' | 'replace-image' | 'footnote' | null>(null)
+  const [toolMenu, setToolMenu] = useState<'align' | 'classes' | 'more-inline' | 'insert' | null>(null)
   const [linkDraft, setLinkDraft] = useState('')
   const [linkError, setLinkError] = useState<string | null>(null)
+  const [footnoteInsertBody, setFootnoteInsertBody] = useState('')
+  const [footnoteInsertStyle, setFootnoteInsertStyle] = useState<FootnoteNumberStyle>('bracket')
+  const [footnoteInsertError, setFootnoteInsertError] = useState<string | null>(null)
+  const [footnoteEditDraft, setFootnoteEditDraft] = useState('')
+  const [footnoteRemoveOpen, setFootnoteRemoveOpen] = useState(false)
+  const [footnoteRemoveAlsoDef, setFootnoteRemoveAlsoDef] = useState(false)
   const [insertAltDraft, setInsertAltDraft] = useState('')
+  const [insertWithCaption, setInsertWithCaption] = useState(false)
+  const [insertCaptionDraft, setInsertCaptionDraft] = useState('')
+  const [insertWidthClass, setInsertWidthClass] = useState<ImageWidthClass | ''>('')
+  const [customClassDraft, setCustomClassDraft] = useState('')
+  const [rubyDraft, setRubyDraft] = useState('')
+  const [activeCharGroup, setActiveCharGroup] = useState(SPECIAL_CHAR_GROUPS[0]!.id)
 
   const frame = useRef<HTMLIFrameElement>(null)
   const blobCache = useRef<PreviewBlobCache>(new PreviewBlobCache())
   const readyDocs = useRef<WeakSet<Document>>(new WeakSet())
   const attachedDoc = useRef<Document | null>(null)
   const savedRange = useRef<Range | null>(null)
+  const plainPastePending = useRef(false)
+  const onEnsureUtilityClassesRef = useRef(onEnsureUtilityClasses)
+  onEnsureUtilityClassesRef.current = onEnsureUtilityClasses
   const revealRef = useRef(revealFragment ?? null)
   revealRef.current = revealFragment ?? null
   const onSelectionChangeRef = useRef(onSelectionChange)
@@ -347,11 +468,15 @@ export function WysiwygPane({
     }
     setToolbar({
       block: currentBlockTag(sel, doc.body),
+      list: currentListTag(sel, doc.body),
       strong: isInlineActive(sel, doc.body, 'strong'),
       em: isInlineActive(sel, doc.body, 'em'),
       code: isInlineActive(sel, doc.body, 'code'),
       sup: isInlineActive(sel, doc.body, 'sup'),
       sub: isInlineActive(sel, doc.body, 'sub'),
+      del: isInlineActive(sel, doc.body, 'del'),
+      mark: isInlineActive(sel, doc.body, 'mark'),
+      classes: getBlockClasses(sel, doc.body),
     })
   }, [])
 
@@ -448,6 +573,168 @@ export function WysiwygPane({
       if (blockActionRef.current === applyBlock) blockActionRef.current = null
     }
   }, [blockActionRef, applyBlock])
+
+  const runWithUtilityClasses = useCallback(
+    (keys: UtilityClassKey[], actionLabel: string, action: () => void) => {
+      const guard = onEnsureUtilityClassesRef.current
+      if (!guard) {
+        action()
+        return
+      }
+      if (guard(keys, actionLabel, action)) {
+        action()
+      }
+    },
+    [],
+  )
+
+  const applyList = useCallback(
+    (tag: ListTag) => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const sel = restoreRange(doc)
+      if (!sel) return
+      if (toggleList(doc, sel, doc.body, tag)) {
+        commitDomMutation(doc)
+      }
+    },
+    [commitDomMutation, restoreRange],
+  )
+
+  const applyAlign = useCallback(
+    (align: AlignClass) => {
+      const labels: Record<AlignClass, string> = {
+        'align-left': '左对齐',
+        'align-center': '居中对齐',
+        'align-right': '右对齐',
+        'align-justify': '两端对齐',
+      }
+      runWithUtilityClasses([align], labels[align], () => {
+        const doc = frame.current?.contentDocument
+        if (!doc?.body) return
+        const sel = restoreRange(doc)
+        if (!sel) return
+        if (toggleBlockExclusiveClass(sel, doc.body, ALIGN_CLASSES, align)) {
+          commitDomMutation(doc)
+        }
+      })
+    },
+    [commitDomMutation, restoreRange, runWithUtilityClasses],
+  )
+
+  const applyIndent = useCallback(
+    (indent: IndentClass) => {
+      const label = indent === 'noindent' ? '取消首行缩进' : '悬挂缩进'
+      runWithUtilityClasses([indent], label, () => {
+        const doc = frame.current?.contentDocument
+        if (!doc?.body) return
+        const sel = restoreRange(doc)
+        if (!sel) return
+        if (toggleBlockExclusiveClass(sel, doc.body, INDENT_CLASSES, indent)) {
+          commitDomMutation(doc)
+        }
+      })
+    },
+    [commitDomMutation, restoreRange, runWithUtilityClasses],
+  )
+
+  const applyToggleClass = useCallback(
+    (className: string) => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const sel = restoreRange(doc)
+      if (!sel) return
+      if (toggleBlockClass(sel, doc.body, className)) {
+        commitDomMutation(doc)
+      }
+    },
+    [commitDomMutation, restoreRange],
+  )
+
+  const applyRuby = useCallback(
+    (rtText: string): boolean => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return false
+      const sel = restoreRange(doc)
+      if (!sel) return false
+      if (insertRubyAnnotation(doc, sel, doc.body, rtText)) {
+        commitDomMutation(doc)
+        return true
+      }
+      return false
+    },
+    [commitDomMutation, restoreRange],
+  )
+
+  const handleInsertHr = useCallback(() => {
+    const doc = frame.current?.contentDocument
+    if (!doc?.body) return
+    const sel = restoreRange(doc)
+    if (!sel) return
+    if (insertHorizontalRule(doc, sel, doc.body)) {
+      commitDomMutation(doc)
+    }
+  }, [commitDomMutation, restoreRange])
+
+  const handleInsertSceneBreak = useCallback(() => {
+    runWithUtilityClasses(['scene-break'], '场景分节符', () => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const sel = restoreRange(doc)
+      if (!sel) return
+      if (insertSceneBreak(doc, sel, doc.body)) {
+        commitDomMutation(doc)
+      }
+    })
+  }, [commitDomMutation, restoreRange, runWithUtilityClasses])
+
+  const handleInsertPageBreak = useCallback(() => {
+    runWithUtilityClasses(['page-break'], '强制分页', () => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const sel = restoreRange(doc)
+      if (!sel) return
+      if (insertPageBreak(doc, sel, doc.body)) {
+        commitDomMutation(doc)
+      }
+    })
+  }, [commitDomMutation, restoreRange, runWithUtilityClasses])
+
+  const handleInsertSpecialChar = useCallback(
+    (char: string) => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const sel = restoreRange(doc)
+      if (!sel) return
+      if (insertTextAtRange(doc, sel, doc.body, char)) {
+        commitDomMutation(doc)
+      }
+    },
+    [commitDomMutation, restoreRange],
+  )
+
+  const openFootnotePopover = useCallback(() => {
+    setFootnoteInsertBody('')
+    setFootnoteInsertError(null)
+    setToolMenu(null)
+    setPopover((cur) => (cur === 'footnote' ? null : 'footnote'))
+  }, [])
+
+  useEffect(() => {
+    if (!layoutActionRef) return
+    const dispatch = (action: WysiwygLayoutAction) => {
+      if (action.kind === 'align') applyAlign(action.align)
+      else if (action.kind === 'indent') applyIndent(action.indent)
+      else if (action.kind === 'scene-break') handleInsertSceneBreak()
+      else if (action.kind === 'page-break') handleInsertPageBreak()
+      else if (action.kind === 'list') applyList(action.list)
+      else if (action.kind === 'footnote') openFootnotePopover()
+    }
+    layoutActionRef.current = dispatch
+    return () => {
+      if (layoutActionRef.current === dispatch) layoutActionRef.current = null
+    }
+  }, [layoutActionRef, applyAlign, applyIndent, handleInsertSceneBreak, handleInsertPageBreak, applyList, openFootnotePopover])
 
   const handleClearFormatting = useCallback(() => {
     const doc = frame.current?.contentDocument
@@ -682,29 +969,42 @@ export function WysiwygPane({
       }
 
       const onPaste = (event: ClipboardEvent) => {
+        if (!event.clipboardData) return
+        const plainOnly = plainPastePending.current
+        plainPastePending.current = false
         const chapterPath = latest.current.path
-        const files = extractImageFilesFromDataTransfer(event.clipboardData)
-        const html = event.clipboardData?.getData('text/html') ?? ''
-        if (files.length > 0 && onImportImageRef.current && shouldInterceptHtmlPasteWithFiles(html)) {
-          event.preventDefault()
-          const sel = doc.defaultView?.getSelection()
-          const capturedRange =
-            sel && sel.rangeCount > 0 && doc.body?.contains(sel.getRangeAt(0).startContainer)
-              ? sel.getRangeAt(0).cloneRange()
-              : (savedRange.current?.cloneRange() ?? null)
-          const htmlAlt = files.length === 1 ? extractSingleImageAltFromHtml(html) : ''
-          void importAndInsertFiles(doc, chapterPath, files, capturedRange, htmlAlt)
-          return
+
+        if (!plainOnly) {
+          const files = extractImageFilesFromDataTransfer(event.clipboardData)
+          const html = event.clipboardData.getData('text/html') ?? ''
+          if (files.length > 0 && onImportImageRef.current && shouldInterceptHtmlPasteWithFiles(html)) {
+            event.preventDefault()
+            const sel = doc.defaultView?.getSelection()
+            const capturedRange =
+              sel && sel.rangeCount > 0 && doc.body?.contains(sel.getRangeAt(0).startContainer)
+                ? sel.getRangeAt(0).cloneRange()
+                : (savedRange.current?.cloneRange() ?? null)
+            const htmlAlt = files.length === 1 ? extractSingleImageAltFromHtml(html) : ''
+            void importAndInsertFiles(doc, chapterPath, files, capturedRange, htmlAlt)
+            return
+          }
         }
 
-        // Mixed rich-HTML paste: let the browser insert prose + images, then convert any embedded
-        // `data:image/...` or `blob:` `<img>` into a real book resource before serialization.
-        queueMicrotask(() => {
-          if (loadedPath.current !== chapterPath || frame.current?.contentDocument !== doc) return
-          if (hydrateEmbeddedImages(doc, chapterPath)) {
-            commitDomMutation(doc)
+        event.preventDefault()
+        const rawHtml = plainOnly ? '' : event.clipboardData.getData('text/html')
+        const rawText = event.clipboardData.getData('text/plain')
+        const cleanHtml = rawHtml ? sanitizePastedHtml(rawHtml) : plainTextToHtml(rawText)
+        const fallbackHtml = cleanHtml || plainTextToHtml(rawText)
+        if (!fallbackHtml) return
+
+        const sel = doc.defaultView?.getSelection()
+        if (!sel || !doc.body) return
+        if (insertSanitizedHtmlAtRange(doc, sel, doc.body, fallbackHtml)) {
+          if (!plainOnly) {
+            hydrateEmbeddedImages(doc, chapterPath)
           }
-        })
+          commitDomMutation(doc)
+        }
       }
 
       const onDragOver = (event: DragEvent) => {
@@ -752,8 +1052,44 @@ export function WysiwygPane({
           const rawAlt = img.hasAttribute('data-booksmith-no-alt')
             ? ''
             : (img.getAttribute('data-booksmith-orig-alt') ?? img.getAttribute('alt') ?? '')
+          const hasFigure = Boolean(findFigureAncestor(img, doc.body))
+          const caption = getFigureCaptionText(img, doc.body) ?? ''
+          const widthClass = getImageWidthClass(img)
+
+          const cur = latest.current
+          let metaParts: string[] = []
+          try {
+            const targetPath = resolvePath(dirname(cur.path), splitFragment(rawSrc).path)
+            const bytes = cur.archive.entries.get(targetPath)
+            const mime = mediaTypeOf(targetPath, cur.pkg)
+            const dims = bytes ? probeImageDimensions(bytes, mime) : null
+            if (dims) {
+              metaParts.push(`${dims.width}×${dims.height}`)
+            } else if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              metaParts.push(`${img.naturalWidth}×${img.naturalHeight}`)
+            }
+            if (bytes && bytes.byteLength > 0) {
+              metaParts.push(formatBytes(bytes.byteLength))
+            }
+          } catch {
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              metaParts = [`${img.naturalWidth}×${img.naturalHeight}`]
+            }
+          }
+
           setImageAltDraft(rawAlt)
-          setContext({ kind: 'image', src: rawSrc, alt: rawAlt, el: img })
+          setCaptionDraft(caption)
+          setCaptionPopoverOpen(false)
+          setContext({
+            kind: 'image',
+            src: rawSrc,
+            alt: rawAlt,
+            widthClass,
+            hasFigure,
+            caption,
+            metaLabel: metaParts.length > 0 ? metaParts.join(' · ') : null,
+            el: img,
+          })
           setPopover(null)
           return
         }
@@ -761,13 +1097,61 @@ export function WysiwygPane({
         const anchor = findAncestor(target, doc.body, (el) => el.tagName.toLowerCase() === 'a')
         if (anchor) {
           event.preventDefault()
+          const rawHref = anchor.getAttribute('href') ?? ''
+          const session = liveSession.current
+          const currentXhtml =
+            hasPendingEdit.current && doc.body
+              ? replaceBodyInXhtml(session.xhtml, serializeEditableBody(doc.body, session.xhtml, session.islands))
+              : session.xhtml
+          const scanned = scanChapterFootnotes(currentXhtml, latest.current.path)
+          const anchorId = anchor.getAttribute('id')
+          const matchedFootnote = scanned.find(
+            (fn) =>
+              (anchorId !== null && fn.refId === anchorId) ||
+              (fn.href === rawHref &&
+                (fn.refId === null ||
+                  anchor.getAttribute('epub:type')?.includes('noteref') ||
+                  anchor.getAttribute('role') === 'doc-noteref' ||
+                  anchor.classList.contains('noteref') ||
+                  Boolean(anchor.closest('sup')))),
+          )
+          if (matchedFootnote) {
+            anchor.setAttribute('data-booksmith-selected', 'true')
+            setFootnoteEditDraft(matchedFootnote.bodyText ?? '')
+            setFootnoteRemoveOpen(false)
+            setFootnoteRemoveAlsoDef(false)
+            setContext({
+              kind: 'footnote',
+              refId: matchedFootnote.refId,
+              defId: matchedFootnote.defId,
+              href: matchedFootnote.href,
+              label: matchedFootnote.label,
+              bodyText: matchedFootnote.bodyText,
+              editableInChapter: matchedFootnote.editableInChapter,
+              el: anchor,
+            })
+            setPopover(null)
+            return
+          }
           anchor.setAttribute('data-booksmith-selected', 'true')
-          setContext({ kind: 'link', href: anchor.getAttribute('href') ?? '', el: anchor })
+          setContext({ kind: 'link', href: rawHref, el: anchor })
           setPopover(null)
           return
         }
 
         setContext(null)
+      }
+
+      const onCopy = (event: ClipboardEvent) => {
+        const sel = doc.defaultView?.getSelection()
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !event.clipboardData) return
+        const scratch = doc.createElement('div')
+        scratch.appendChild(sel.getRangeAt(0).cloneContents())
+        const html = `<div ${INTERNAL_CLIPBOARD_MARKER}>${scratch.innerHTML}</div>`
+        const text = sel.toString()
+        event.preventDefault()
+        event.clipboardData.setData('text/html', html)
+        event.clipboardData.setData('text/plain', text)
       }
 
       const onKeyDown = (event: KeyboardEvent) => {
@@ -776,6 +1160,23 @@ export function WysiwygPane({
           event.preventDefault()
           applyBlock(headingTag)
           return
+        }
+        const alignKey = matchAlignShortcut(event)
+        if (alignKey) {
+          event.preventDefault()
+          applyAlign(alignKey)
+          return
+        }
+        if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          const sel = doc.defaultView?.getSelection()
+          if (sel && doc.body && currentListTag(sel, doc.body)) {
+            event.preventDefault()
+            const changed = event.shiftKey
+              ? outdentListItem(doc, sel, doc.body)
+              : indentListItem(doc, sel, doc.body)
+            if (changed) commitDomMutation(doc)
+            return
+          }
         }
         const modifier = event.metaKey || event.ctrlKey
         if (event.ctrlKey && event.key === 'Tab') {
@@ -786,6 +1187,13 @@ export function WysiwygPane({
         }
         if (modifier) {
           const key = event.key.toLowerCase()
+          if (key === 'v' && event.shiftKey) {
+            plainPastePending.current = true
+            window.setTimeout(() => {
+              plainPastePending.current = false
+            }, 300)
+            return
+          }
           if (key === 's' && !event.shiftKey) {
             event.preventDefault()
             emitNow()
@@ -816,6 +1224,26 @@ export function WysiwygPane({
           if (key === 'i' && !event.shiftKey) {
             event.preventDefault()
             applyInline('em')
+            return
+          }
+          if (key === 'e' && !event.shiftKey) {
+            event.preventDefault()
+            applyInline('code')
+            return
+          }
+          if (key === 'x' && event.shiftKey) {
+            event.preventDefault()
+            applyInline('del')
+            return
+          }
+          if (event.shiftKey && (event.code === 'Digit7' || event.key === '7')) {
+            event.preventDefault()
+            applyList('ol')
+            return
+          }
+          if (event.shiftKey && (event.code === 'Digit8' || event.key === '8')) {
+            event.preventDefault()
+            applyList('ul')
             return
           }
           if (key === 'z') {
@@ -849,6 +1277,7 @@ export function WysiwygPane({
       doc.body.addEventListener('input', onInput)
       doc.body.addEventListener('paste', onPaste)
       doc.body.addEventListener('click', onClick)
+      doc.body.addEventListener('copy', onCopy)
       doc.body.addEventListener('keyup', onSelectionChange)
       doc.body.addEventListener('mouseup', onSelectionChange)
       doc.addEventListener('dragover', onDragOver)
@@ -861,6 +1290,7 @@ export function WysiwygPane({
         doc.body?.removeEventListener('input', onInput)
         doc.body?.removeEventListener('paste', onPaste)
         doc.body?.removeEventListener('click', onClick)
+        doc.body?.removeEventListener('copy', onCopy)
         doc.body?.removeEventListener('keyup', onSelectionChange)
         doc.body?.removeEventListener('mouseup', onSelectionChange)
         doc.removeEventListener('dragover', onDragOver)
@@ -871,8 +1301,10 @@ export function WysiwygPane({
       }
     },
     [
+      applyAlign,
       applyBlock,
       applyInline,
+      applyList,
       commitDomMutation,
       emitNow,
       handleInsertSplitMarker,
@@ -1145,7 +1577,9 @@ export function WysiwygPane({
   }, [archive, path])
 
   const imageThumbnails = useMemo(() => {
-    if (popover !== 'image') return { urls: new Map<string, string>(), blobs: [] as string[] }
+    if (popover !== 'image' && popover !== 'replace-image') {
+      return { urls: new Map<string, string>(), blobs: [] as string[] }
+    }
     const urls = new Map<string, string>()
     const blobs: string[] = []
     for (const item of bookImages) {
@@ -1230,29 +1664,142 @@ export function WysiwygPane({
     }
   }
 
-  const handleInsertImage = (targetPath: string, relativeHref: string) => {
-    const doc = frame.current?.contentDocument
-    if (!doc?.body) return
+  const resolveBookImageUrl = (targetPath: string): string | null => {
     const resolved = resolveAsset?.(targetPath)
-    let imgUrl: string | null = null
     if (resolved?.kind === 'url') {
-      imgUrl = resolved.url
       loadedDeps.current.set(targetPath, { bytes: undefined, assetKey: resolved.key, mime: resolved.mime })
-    } else {
-      const bytes = resolved?.kind === 'bytes' ? resolved.bytes : archive.entries.get(targetPath)
-      if (!bytes) return
-      const mime = resolved?.kind === 'bytes' ? resolved.mime : mediaTypeOf(targetPath, pkg)
-      imgUrl = blobCache.current.urlFor(targetPath, bytes, mime)
-      loadedDeps.current.set(targetPath, { bytes, mime })
+      return resolved.url
+    }
+    const bytes = resolved?.kind === 'bytes' ? resolved.bytes : archive.entries.get(targetPath)
+    if (!bytes) return null
+    const mime = resolved?.kind === 'bytes' ? resolved.mime : mediaTypeOf(targetPath, pkg)
+    const imgUrl = blobCache.current.urlFor(targetPath, bytes, mime)
+    loadedDeps.current.set(targetPath, { bytes, mime })
+    return imgUrl
+  }
+
+  const handleInsertImage = (targetPath: string, relativeHref: string) => {
+    const imgUrl = resolveBookImageUrl(targetPath)
+    if (!imgUrl) return
+
+    if (popover === 'replace-image' && context?.kind === 'image') {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      replaceImageSource(context.el, imgUrl, relativeHref)
+      const bytes = archive.entries.get(targetPath)
+      const mime = mediaTypeOf(targetPath, pkg)
+      const dims = bytes ? probeImageDimensions(bytes, mime) : null
+      const metaParts: string[] = []
+      if (dims) metaParts.push(`${dims.width}×${dims.height}`)
+      if (bytes && bytes.byteLength > 0) metaParts.push(formatBytes(bytes.byteLength))
+      setContext({
+        ...context,
+        src: relativeHref,
+        metaLabel: metaParts.length > 0 ? metaParts.join(' · ') : null,
+      })
+      setPopover(null)
+      commitDomMutation(doc)
+      return
     }
 
-    const sel = restoreRange(doc)
-    if (!sel || sel.rangeCount === 0) return
-    const altText = insertAltDraft.trim() || basename(targetPath).replace(/\.[^.]+$/, '')
-    insertImageAtRange(doc, sel.getRangeAt(0), imgUrl, relativeHref, altText)
-    setInsertAltDraft('')
-    setPopover(null)
-    commitDomMutation(doc)
+    const keys: UtilityClassKey[] = []
+    if (insertWithCaption) keys.push('figure-block')
+    if (insertWidthClass) keys.push(insertWidthClass)
+
+    const doInsert = () => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const sel = restoreRange(doc)
+      if (!sel || sel.rangeCount === 0) return
+      const altText = insertAltDraft.trim() || basename(targetPath).replace(/\.[^.]+$/, '')
+      insertImageAtRange(doc, sel.getRangeAt(0), imgUrl, relativeHref, altText, {
+        withCaption: insertWithCaption,
+        captionText: insertCaptionDraft.trim() || altText,
+        widthClass: insertWidthClass || null,
+        body: doc.body,
+      })
+      setInsertAltDraft('')
+      setInsertCaptionDraft('')
+      setInsertWithCaption(false)
+      setInsertWidthClass('')
+      setPopover(null)
+      commitDomMutation(doc)
+    }
+
+    if (keys.length > 0) {
+      runWithUtilityClasses(keys, insertWithCaption ? '插入带图注插图' : '设置图片宽度', doInsert)
+    } else {
+      doInsert()
+    }
+  }
+
+  const resolveLiveImage = (doc: Document, img: HTMLImageElement, rawSrc: string): HTMLImageElement | null => {
+    if (img.isConnected && doc.body.contains(img)) return img
+    for (const candidate of Array.from(doc.body.querySelectorAll('img'))) {
+      if ((candidate.getAttribute('data-booksmith-src') ?? candidate.getAttribute('src')) === rawSrc) {
+        return candidate as HTMLImageElement
+      }
+    }
+    return null
+  }
+
+  const handleSetImageWidth = (widthClass: ImageWidthClass | null) => {
+    if (context?.kind !== 'image') return
+    const snapshot = context
+    const apply = () => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const liveImg = resolveLiveImage(doc, snapshot.el, snapshot.src)
+      if (!liveImg) return
+      liveImg.setAttribute('data-booksmith-selected', 'true')
+      setImageWidthClass(liveImg, widthClass)
+      setContext({
+        ...snapshot,
+        el: liveImg,
+        widthClass: getImageWidthClass(liveImg),
+        hasFigure: Boolean(findFigureAncestor(liveImg, doc.body)),
+        caption: getFigureCaptionText(liveImg, doc.body) ?? '',
+      })
+      commitDomMutation(doc)
+    }
+    if (widthClass) {
+      runWithUtilityClasses([widthClass], `图片宽度 ${widthClass.replace('img-w', '')}%`, apply)
+    } else {
+      apply()
+    }
+  }
+
+  const handleSaveImageCaption = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (context?.kind !== 'image') return
+    const snapshot = context
+    const draft = captionDraft
+    const apply = () => {
+      const doc = frame.current?.contentDocument
+      if (!doc?.body) return
+      const liveImg = resolveLiveImage(doc, snapshot.el, snapshot.src)
+      if (!liveImg) return
+      const nextCaption = draft.trim() || snapshot.alt || '图注'
+      if (setImageCaption(doc, liveImg, doc.body, nextCaption)) {
+        liveImg.setAttribute('data-booksmith-selected', 'true')
+        setContext({ ...snapshot, el: liveImg, hasFigure: true, caption: nextCaption })
+        setCaptionDraft(nextCaption)
+        setCaptionPopoverOpen(false)
+        commitDomMutation(doc)
+      }
+    }
+    runWithUtilityClasses(['figure-block'], '添加图片图注', apply)
+  }
+
+  const handleRemoveImageCaption = () => {
+    const doc = frame.current?.contentDocument
+    if (!doc?.body || context?.kind !== 'image') return
+    if (setImageCaption(doc, context.el, doc.body, null)) {
+      setContext({ ...context, hasFigure: false, caption: '' })
+      setCaptionDraft('')
+      setCaptionPopoverOpen(false)
+      commitDomMutation(doc)
+    }
   }
 
   const handleUpdateImageAlt = (event: React.FormEvent) => {
@@ -1275,9 +1822,202 @@ export function WysiwygPane({
   const handleDeleteImage = () => {
     const doc = frame.current?.contentDocument
     if (!doc?.body || context?.kind !== 'image') return
-    context.el.remove()
+    const figure = findFigureAncestor(context.el, doc.body)
+    if (figure) figure.remove()
+    else context.el.remove()
     setContext(null)
     commitDomMutation(doc)
+  }
+
+  const getCurrentSerializedXhtml = (): string => {
+    const doc = frame.current?.contentDocument
+    const session = liveSession.current
+    if (hasPendingEdit.current && doc?.body) {
+      return replaceBodyInXhtml(session.xhtml, serializeEditableBody(doc.body, session.xhtml, session.islands))
+    }
+    return session.xhtml
+  }
+
+  const applyFullXhtmlMutation = (nextXhtml: string) => {
+    clearTimers()
+    hasPendingEdit.current = false
+    const doc = frame.current?.contentDocument
+    const cur = latest.current
+    if (!doc?.body || !isDocReady()) {
+      liveSession.current = { ...liveSession.current, xhtml: nextXhtml }
+      lastSyncedXhtml.current = nextXhtml
+      onChangeRef.current(nextXhtml)
+      return
+    }
+    const prevHtml = doc.body.innerHTML
+    const prevStack = undoStack.current.slice(0, undoIndex.current + 1)
+    loadDocumentIntoFrame(cur.path, nextXhtml, cur.archive, cur.pkg, cur.externalVersion, cur.resolveAsset)
+    const nextHtml = doc.body.innerHTML
+    if (prevStack.length > 0 && prevHtml !== nextHtml) {
+      const merged = [...prevStack, nextHtml]
+      if (merged.length > MAX_UNDO_HISTORY) merged.shift()
+      undoStack.current = merged
+      undoIndex.current = merged.length - 1
+      updateUndoFlags()
+    }
+    onChangeRef.current(nextXhtml)
+  }
+
+  const submitInsertFootnote = (event: React.FormEvent) => {
+    event.preventDefault()
+    const trimmed = footnoteInsertBody.trim()
+    if (!trimmed) {
+      setFootnoteInsertError('请输入脚注正文内容')
+      return
+    }
+    const doc = frame.current?.contentDocument
+    if (!doc?.body) return
+
+    let range: Range | null = null
+    const sel = restoreRange(doc)
+    if (sel && sel.rangeCount > 0 && doc.body.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      range = sel.getRangeAt(0).cloneRange()
+      range.collapse(false)
+    } else {
+      const fallbackBlocks = Array.from(doc.body.children).filter(
+        (el) => !(el.tagName.toLowerCase() === 'section' && (el.classList.contains('footnotes') || el.getAttribute('epub:type')?.includes('footnotes'))),
+      )
+      const targetBlock = fallbackBlocks[fallbackBlocks.length - 1] ?? doc.body
+      range = doc.createRange()
+      range.selectNodeContents(targetBlock)
+      range.collapse(false)
+    }
+
+    const insideFootnoteSection = findAncestor(
+      range.startContainer,
+      doc.body,
+      (el) =>
+        el.getAttribute('epub:type')?.includes('footnotes') ||
+        el.getAttribute('epub:type')?.includes('footnote') ||
+        el.classList.contains('footnotes') ||
+        el.classList.contains('footnote'),
+    )
+    if (insideFootnoteSection) {
+      setFootnoteInsertError('不能在脚注区内部嵌套插入脚注，请先将光标移回正文')
+      return
+    }
+
+    const island = findIslandAncestor(range.startContainer, doc.body)
+    if (island) {
+      range.setStartAfter(island)
+      range.collapse(true)
+    }
+
+    const existingRef = findAncestor(
+      range.startContainer,
+      doc.body,
+      (el) => el.tagName.toLowerCase() === 'sup' || el.tagName.toLowerCase() === 'a',
+    )
+    if (existingRef) {
+      range.setStartAfter(existingRef)
+      range.collapse(true)
+    }
+
+    // Inline void sentinel shares `@booksmith/core`'s exact EPUB 3 footnote engine across Code and WYSIWYG.
+    // See ADR 2026-12-04-epub3-footnote-workflow.
+    const sentinelClass = 'booksmith-footnote-sentinel'
+    const sentinel = doc.createElement('br')
+    sentinel.setAttribute('class', sentinelClass)
+    range.insertNode(sentinel)
+
+    const session = liveSession.current
+    const serializedBody = serializeEditableBody(doc.body, session.xhtml, session.islands)
+    const withSentinel = replaceBodyInXhtml(session.xhtml, serializedBody)
+    sentinel.remove()
+
+    const sentinelTag = `<br class="${sentinelClass}" />`
+    const offset = withSentinel.indexOf(sentinelTag)
+    if (offset < 0) {
+      setFootnoteInsertError('未能定位插入位置，请点击正文段落后重试')
+      return
+    }
+    const cleanXhtml = withSentinel.slice(0, offset) + withSentinel.slice(offset + sentinelTag.length)
+
+    try {
+      const result = insertFootnoteAtOffset(cleanXhtml, {
+        offset,
+        bodyText: trimmed,
+        style: footnoteInsertStyle,
+      })
+      setFootnoteInsertBody('')
+      setFootnoteInsertError(null)
+      setPopover(null)
+      applyFullXhtmlMutation(result.xhtml)
+    } catch (error) {
+      setFootnoteInsertError(error instanceof Error ? error.message : '插入脚注失败')
+    }
+  }
+
+  const handleSaveFootnoteBody = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (context?.kind !== 'footnote' || !context.editableInChapter) return
+    const nextBody = footnoteEditDraft.trim()
+    if (!nextBody) return
+    const currentXhtml = getCurrentSerializedXhtml()
+    const res = updateFootnoteBody(currentXhtml, context.defId, nextBody)
+    if (!res.updated) return
+
+    const prevRefId = context.refId
+    const prevDefId = context.defId
+    const prevHref = context.href
+    const prevLabel = context.label
+    applyFullXhtmlMutation(res.xhtml)
+
+    // Re-select the updated noteref so the user sees immediate confirmation in the context bar.
+    const doc = frame.current?.contentDocument
+    if (doc?.body) {
+      const liveAnchor =
+        (prevRefId ? doc.getElementById(prevRefId) : null) ??
+        Array.from(doc.body.querySelectorAll('a')).find((a) => a.getAttribute('href') === prevHref) ??
+        null
+      if (liveAnchor) {
+        liveAnchor.setAttribute('data-booksmith-selected', 'true')
+        setFootnoteEditDraft(nextBody)
+        setContext({
+          kind: 'footnote',
+          refId: prevRefId,
+          defId: prevDefId,
+          href: prevHref,
+          label: prevLabel,
+          bodyText: nextBody,
+          editableInChapter: true,
+          el: liveAnchor,
+        })
+      }
+    }
+  }
+
+  const handleJumpToFootnoteDef = () => {
+    if (context?.kind !== 'footnote') return
+    const doc = frame.current?.contentDocument
+    const win = frame.current?.contentWindow
+    if (!doc || !win) return
+    scrollWysiwygToFragment(doc, win, context.defId)
+  }
+
+  const handleRemoveFootnote = () => {
+    if (context?.kind !== 'footnote') return
+    const currentXhtml = getCurrentSerializedXhtml()
+    const res = removeFootnoteReference(
+      currentXhtml,
+      {
+        refId: context.refId ?? undefined,
+        defId: context.defId,
+      },
+      {
+        deleteDefinition: context.editableInChapter && footnoteRemoveAlsoDef,
+      },
+    )
+    setFootnoteRemoveOpen(false)
+    setFootnoteRemoveAlsoDef(false)
+    if (res.removedRef) {
+      applyFullXhtmlMutation(res.xhtml)
+    }
   }
 
   if (xmlError) {
@@ -1294,7 +2034,14 @@ export function WysiwygPane({
     )
   }
 
-  const resolvedTarget = context?.kind === 'link' ? resolveInBookLink(path, context.href) : null
+  const resolvedTarget =
+    context?.kind === 'link' || context?.kind === 'footnote' ? resolveInBookLink(path, context.href) : null
+  const activeAlign = ALIGN_CLASSES.find((cls) => toolbar.classes.includes(cls)) ?? null
+  const activeIndent = INDENT_CLASSES.find((cls) => toolbar.classes.includes(cls)) ?? null
+  const hasMoreInlineActive =
+    toolbar.code || toolbar.sup || toolbar.sub || toolbar.del || toolbar.mark
+  const currentCharGroup =
+    SPECIAL_CHAR_GROUPS.find((g) => g.id === activeCharGroup) ?? SPECIAL_CHAR_GROUPS[0]!
 
   return (
     <div className="wysiwyg-pane" data-path={path}>
@@ -1314,6 +2061,8 @@ export function WysiwygPane({
           <option value="h2">标题 2</option>
           <option value="h3">标题 3</option>
           <option value="h4">标题 4</option>
+          <option value="blockquote">引用</option>
+          <option value="pre">代码块</option>
           {toolbar.block === 'other' ? <option value="other">特殊块</option> : null}
         </select>
 
@@ -1339,45 +2088,373 @@ export function WysiwygPane({
         >
           <Italic size={14} strokeWidth={1.85} aria-hidden="true" />
         </button>
+
+        <Popover.Root
+          open={toolMenu === 'more-inline'}
+          onOpenChange={(open) => {
+            setToolMenu(open ? 'more-inline' : null)
+            if (open) setRubyDraft('')
+          }}
+        >
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className={`wysiwyg-tool${toolMenu === 'more-inline' || hasMoreInlineActive ? ' on' : ''}`}
+              aria-label="更多行内格式"
+              title="行内代码 / 上标 / 下标 / 删除线 / 高亮 / 注音 / 清除格式"
+            >
+              <MoreHorizontal size={14} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content className="code-popover" sideOffset={6} collisionPadding={12} align="start">
+              <div className="popover-action-row">
+                <button
+                  type="button"
+                  className={`popover-chip-btn${toolbar.code ? ' on' : ''}`}
+                  aria-pressed={toolbar.code}
+                  aria-label="行内代码"
+                  onClick={() => {
+                    applyInline('code')
+                    setToolMenu(null)
+                  }}
+                >
+                  <Code size={13} aria-hidden="true" />
+                  <span>代码</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${toolbar.sup ? ' on' : ''}`}
+                  aria-pressed={toolbar.sup}
+                  aria-label="上标"
+                  onClick={() => {
+                    applyInline('sup')
+                    setToolMenu(null)
+                  }}
+                >
+                  <Superscript size={13} aria-hidden="true" />
+                  <span>上标</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${toolbar.sub ? ' on' : ''}`}
+                  aria-pressed={toolbar.sub}
+                  aria-label="下标"
+                  onClick={() => {
+                    applyInline('sub')
+                    setToolMenu(null)
+                  }}
+                >
+                  <Subscript size={13} aria-hidden="true" />
+                  <span>下标</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${toolbar.del ? ' on' : ''}`}
+                  aria-pressed={toolbar.del}
+                  aria-label="删除线"
+                  onClick={() => {
+                    applyInline('del')
+                    setToolMenu(null)
+                  }}
+                >
+                  <Strikethrough size={13} aria-hidden="true" />
+                  <span>删除线</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${toolbar.mark ? ' on' : ''}`}
+                  aria-pressed={toolbar.mark}
+                  aria-label="高亮"
+                  onClick={() => {
+                    applyInline('mark')
+                    setToolMenu(null)
+                  }}
+                >
+                  <Highlighter size={13} aria-hidden="true" />
+                  <span>高亮</span>
+                </button>
+                <button
+                  type="button"
+                  className="popover-chip-btn"
+                  aria-label="清除行内格式"
+                  onClick={() => {
+                    handleClearFormatting()
+                    setToolMenu(null)
+                  }}
+                >
+                  <RemoveFormatting size={13} aria-hidden="true" />
+                  <span>清除格式</span>
+                </button>
+              </div>
+              <form
+                className="popover-inline-form"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  if (applyRuby(rubyDraft)) setToolMenu(null)
+                }}
+              >
+                <input
+                  type="text"
+                  placeholder="拼音 / 假名注音 <ruby>"
+                  aria-label="注音文本"
+                  value={rubyDraft}
+                  onChange={(event) => setRubyDraft(event.target.value)}
+                />
+                <Button variant="secondary" size="sm" type="submit" disabled={!rubyDraft.trim()}>
+                  注音
+                </Button>
+              </form>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+
+        <span className="wysiwyg-sep" aria-hidden="true" />
+
         <button
           type="button"
-          className={`wysiwyg-tool${toolbar.code ? ' on' : ''}`}
-          aria-pressed={toolbar.code}
-          aria-label="行内代码"
-          title="行内代码"
-          onClick={() => applyInline('code')}
+          className={`wysiwyg-tool${toolbar.list === 'ul' ? ' on' : ''}`}
+          aria-pressed={toolbar.list === 'ul'}
+          aria-label="无序列表"
+          title={`无序列表 (${formatShortcut('Mod+Shift+8')})`}
+          onClick={() => applyList('ul')}
         >
-          <Code size={14} strokeWidth={1.85} aria-hidden="true" />
+          <List size={14} strokeWidth={1.8} aria-hidden="true" />
         </button>
         <button
           type="button"
-          className={`wysiwyg-tool${toolbar.sup ? ' on' : ''}`}
-          aria-pressed={toolbar.sup}
-          aria-label="上标"
-          title="上标"
-          onClick={() => applyInline('sup')}
+          className={`wysiwyg-tool${toolbar.list === 'ol' ? ' on' : ''}`}
+          aria-pressed={toolbar.list === 'ol'}
+          aria-label="有序列表"
+          title={`有序列表 (${formatShortcut('Mod+Shift+7')})`}
+          onClick={() => applyList('ol')}
         >
-          <Superscript size={14} strokeWidth={1.85} aria-hidden="true" />
+          <ListOrdered size={14} strokeWidth={1.8} aria-hidden="true" />
         </button>
-        <button
-          type="button"
-          className={`wysiwyg-tool${toolbar.sub ? ' on' : ''}`}
-          aria-pressed={toolbar.sub}
-          aria-label="下标"
-          title="下标"
-          onClick={() => applyInline('sub')}
+
+        <Popover.Root
+          open={toolMenu === 'align'}
+          onOpenChange={(open) => setToolMenu(open ? 'align' : null)}
         >
-          <Subscript size={14} strokeWidth={1.85} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="wysiwyg-tool"
-          aria-label="清除行内格式"
-          title="清除行内格式"
-          onClick={handleClearFormatting}
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className={`wysiwyg-tool${toolMenu === 'align' || activeAlign || activeIndent ? ' on' : ''}`}
+              aria-label="对齐与缩进"
+              title="段落对齐与首行/悬挂缩进"
+            >
+              {activeAlign === 'align-center' ? (
+                <AlignCenter size={14} strokeWidth={1.8} aria-hidden="true" />
+              ) : activeAlign === 'align-right' ? (
+                <AlignRight size={14} strokeWidth={1.8} aria-hidden="true" />
+              ) : activeAlign === 'align-justify' ? (
+                <AlignJustify size={14} strokeWidth={1.8} aria-hidden="true" />
+              ) : (
+                <AlignLeft size={14} strokeWidth={1.8} aria-hidden="true" />
+              )}
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content className="code-popover" sideOffset={6} collisionPadding={12} align="start">
+              <div className="popover-section-label">段落对齐</div>
+              <div className="popover-action-row">
+                <button
+                  type="button"
+                  className={`popover-chip-btn${activeAlign === 'align-left' ? ' on' : ''}`}
+                  aria-label="左对齐"
+                  title={formatShortcut('Mod+Shift+L')}
+                  onClick={() => {
+                    applyAlign('align-left')
+                    setToolMenu(null)
+                  }}
+                >
+                  <AlignLeft size={13} aria-hidden="true" />
+                  <span>左对齐</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${activeAlign === 'align-center' ? ' on' : ''}`}
+                  aria-label="居中对齐"
+                  title={formatShortcut('Mod+Shift+E')}
+                  onClick={() => {
+                    applyAlign('align-center')
+                    setToolMenu(null)
+                  }}
+                >
+                  <AlignCenter size={13} aria-hidden="true" />
+                  <span>居中</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${activeAlign === 'align-right' ? ' on' : ''}`}
+                  aria-label="右对齐"
+                  title={formatShortcut('Mod+Shift+R')}
+                  onClick={() => {
+                    applyAlign('align-right')
+                    setToolMenu(null)
+                  }}
+                >
+                  <AlignRight size={13} aria-hidden="true" />
+                  <span>右对齐</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${activeAlign === 'align-justify' ? ' on' : ''}`}
+                  aria-label="两端对齐"
+                  title={formatShortcut('Mod+Shift+J')}
+                  onClick={() => {
+                    applyAlign('align-justify')
+                    setToolMenu(null)
+                  }}
+                >
+                  <AlignJustify size={13} aria-hidden="true" />
+                  <span>两端</span>
+                </button>
+              </div>
+              <div className="popover-section-label">缩进控制</div>
+              <div className="popover-action-row">
+                <button
+                  type="button"
+                  className={`popover-chip-btn${activeIndent === 'noindent' ? ' on' : ''}`}
+                  aria-label="取消首行缩进"
+                  onClick={() => {
+                    applyIndent('noindent')
+                    setToolMenu(null)
+                  }}
+                >
+                  <Pilcrow size={13} aria-hidden="true" />
+                  <span>取消首行缩进</span>
+                </button>
+                <button
+                  type="button"
+                  className={`popover-chip-btn${activeIndent === 'hanging-indent' ? ' on' : ''}`}
+                  aria-label="悬挂缩进"
+                  onClick={() => {
+                    applyIndent('hanging-indent')
+                    setToolMenu(null)
+                  }}
+                >
+                  <Pilcrow size={13} aria-hidden="true" />
+                  <span>悬挂缩进</span>
+                </button>
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+
+        <Popover.Root
+          open={toolMenu === 'classes'}
+          onOpenChange={(open) => {
+            setToolMenu(open ? 'classes' : null)
+            if (open) setCustomClassDraft('')
+          }}
         >
-          <RemoveFormatting size={14} strokeWidth={1.75} aria-hidden="true" />
-        </button>
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className={`wysiwyg-tool${toolMenu === 'classes' || toolbar.classes.length > 0 ? ' on' : ''}`}
+              aria-label="样式类"
+              title="为当前段落挂载或移除 CSS class"
+            >
+              <Tag size={13} strokeWidth={1.8} aria-hidden="true" />
+              {toolbar.classes.length > 0 ? (
+                <span className="wysiwyg-tool-badge">{toolbar.classes.length}</span>
+              ) : null}
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content className="code-popover class-picker-popover" sideOffset={6} collisionPadding={12} align="start">
+              <div className="popover-section-label">当前块已挂载 class</div>
+              {toolbar.classes.length === 0 ? (
+                <p className="class-picker-empty">未挂载自定义类</p>
+              ) : (
+                <div className="class-chip-list">
+                  {toolbar.classes.map((cls) => (
+                    <button
+                      key={cls}
+                      type="button"
+                      className="class-active-chip"
+                      title={`点击移除 .${cls}`}
+                      onClick={() => applyToggleClass(cls)}
+                    >
+                      <span>.{cls}</span>
+                      <X size={11} aria-hidden="true" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <form
+                className="popover-inline-form"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  const clean = customClassDraft.trim().replace(/^\./, '')
+                  if (/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(clean)) {
+                    applyToggleClass(clean)
+                    setCustomClassDraft('')
+                  }
+                }}
+              >
+                <input
+                  type="text"
+                  placeholder="输入自定义类名，如 epigraph"
+                  aria-label="自定义 CSS 类名"
+                  value={customClassDraft}
+                  onChange={(event) => setCustomClassDraft(event.target.value)}
+                />
+                <Button variant="secondary" size="sm" type="submit" disabled={!customClassDraft.trim()}>
+                  添加
+                </Button>
+              </form>
+
+              {linkedClasses.length > 0 ? (
+                <>
+                  <div className="popover-section-label">已关联样式表</div>
+                  <div className="class-option-list">
+                    {linkedClasses.map((item) => {
+                      const active = toolbar.classes.includes(item.className)
+                      return (
+                        <button
+                          key={`${item.sourcePath ?? ''}-${item.className}`}
+                          type="button"
+                          className={`class-option-row${active ? ' on' : ''}`}
+                          onClick={() => applyToggleClass(item.className)}
+                        >
+                          <span className="class-option-name">.{item.className}</span>
+                          {item.summary ? <span className="class-option-summary">{item.summary}</span> : null}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </>
+              ) : (
+                <p className="class-picker-empty">当前章节关联的 CSS 暂无类选择器。</p>
+              )}
+
+              {unlinkedClasses.length > 0 ? (
+                <>
+                  <div className="popover-section-label">书内其他样式表（未关联）</div>
+                  <div className="class-option-list class-option-list-muted">
+                    {unlinkedClasses.slice(0, 12).map((item) => {
+                      const active = toolbar.classes.includes(item.className)
+                      return (
+                        <button
+                          key={`${item.sourcePath ?? ''}-${item.className}`}
+                          type="button"
+                          className={`class-option-row${active ? ' on' : ''}`}
+                          onClick={() => applyToggleClass(item.className)}
+                        >
+                          <span className="class-option-name">.{item.className}</span>
+                          {item.summary ? <span className="class-option-summary">{item.summary}</span> : null}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </>
+              ) : null}
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
 
         <span className="wysiwyg-sep" aria-hidden="true" />
 
@@ -1396,11 +2473,129 @@ export function WysiwygPane({
           className={`wysiwyg-tool${popover === 'image' ? ' on' : ''}`}
           aria-pressed={popover === 'image'}
           aria-label="插入书内图片"
-          title="插入书内图片"
-          onClick={() => setPopover((cur) => (cur === 'image' ? null : 'image'))}
+          title="插入书内图片或带图注插图"
+          onClick={() => {
+            setInsertWithCaption(false)
+            setInsertCaptionDraft('')
+            setInsertWidthClass('')
+            setPopover((cur) => (cur === 'image' ? null : 'image'))
+          }}
         >
           <ImagePlus size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
+
+        <Popover.Root
+          open={toolMenu === 'insert'}
+          onOpenChange={(open) => setToolMenu(open ? 'insert' : null)}
+        >
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className={`wysiwyg-tool${toolMenu === 'insert' ? ' on' : ''}`}
+              aria-label="插入排版元素"
+              title="分隔线 / 场景分节 / 强制分页 / 特殊字符"
+            >
+              <Plus size={14} strokeWidth={1.85} aria-hidden="true" />
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content className="code-popover code-chars-popover" sideOffset={6} collisionPadding={12} align="start">
+              <div className="popover-section-label">注释与分隔</div>
+              <div className="popover-action-row">
+                <button
+                  type="button"
+                  className="popover-chip-btn"
+                  aria-label="插入脚注"
+                  onClick={openFootnotePopover}
+                >
+                  <Asterisk size={13} aria-hidden="true" />
+                  <span>插入脚注</span>
+                </button>
+                {onOpenRenumberFootnotes ? (
+                  <button
+                    type="button"
+                    className="popover-chip-btn"
+                    aria-label="重排脚注编号"
+                    onClick={() => {
+                      setToolMenu(null)
+                      onOpenRenumberFootnotes()
+                    }}
+                  >
+                    <span>重排脚注编号…</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="popover-chip-btn"
+                  aria-label="插入分隔线"
+                  onClick={() => {
+                    handleInsertHr()
+                    setToolMenu(null)
+                  }}
+                >
+                  <Minus size={13} aria-hidden="true" />
+                  <span>分隔线</span>
+                </button>
+                <button
+                  type="button"
+                  className="popover-chip-btn"
+                  aria-label="插入场景分节符"
+                  onClick={() => {
+                    handleInsertSceneBreak()
+                    setToolMenu(null)
+                  }}
+                >
+                  <span>场景分节 * * *</span>
+                </button>
+                <button
+                  type="button"
+                  className="popover-chip-btn"
+                  aria-label="插入强制分页"
+                  onClick={() => {
+                    handleInsertPageBreak()
+                    setToolMenu(null)
+                  }}
+                >
+                  <span>强制分页</span>
+                </button>
+              </div>
+              <div className="popover-section-label">
+                <Omega size={12} aria-hidden="true" /> 常用排版字符
+              </div>
+              <div className="code-chars-tabs" role="tablist" aria-label="特殊字符分组">
+                {SPECIAL_CHAR_GROUPS.map((group) => (
+                  <button
+                    key={group.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={currentCharGroup.id === group.id}
+                    className={`code-chars-tab${currentCharGroup.id === group.id ? ' on' : ''}`}
+                    onClick={() => setActiveCharGroup(group.id)}
+                  >
+                    {group.label}
+                  </button>
+                ))}
+              </div>
+              <div className="code-chars-grid" role="tabpanel" aria-label={currentCharGroup.label}>
+                {currentCharGroup.items.map((item) => (
+                  <button
+                    key={`${currentCharGroup.id}-${item.label}`}
+                    type="button"
+                    className="code-char-btn"
+                    title={item.label}
+                    aria-label={`插入 ${item.label}`}
+                    onClick={() => {
+                      handleInsertSpecialChar(item.char)
+                      setToolMenu(null)
+                    }}
+                  >
+                    {item.display ?? item.char}
+                  </button>
+                ))}
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
 
         {onSplitAtCursor ? (
           <>
@@ -1450,6 +2645,61 @@ export function WysiwygPane({
         </button>
       </div>
 
+      {popover === 'footnote' ? (
+        <form className="wysiwyg-popover wysiwyg-footnote-popover" onSubmit={submitInsertFootnote}>
+          <label className="wysiwyg-popover-field">
+            <span>脚注正文</span>
+            <input
+              autoFocus
+              type="text"
+              placeholder="输入注释说明，将在文末自动生成回跳"
+              aria-invalid={footnoteInsertError ? 'true' : undefined}
+              value={footnoteInsertBody}
+              onChange={(event) => {
+                setFootnoteInsertBody(event.target.value)
+                setFootnoteInsertError(null)
+              }}
+            />
+          </label>
+          <label className="wysiwyg-popover-field wysiwyg-footnote-style-field">
+            <span>编号风格</span>
+            <select
+              aria-label="脚注编号风格"
+              value={footnoteInsertStyle}
+              onChange={(event) => setFootnoteInsertStyle(event.target.value as FootnoteNumberStyle)}
+            >
+              {FOOTNOTE_NUMBER_STYLES.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.example} {item.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="wysiwyg-popover-actions">
+            {onOpenRenumberFootnotes ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                onClick={() => {
+                  setPopover(null)
+                  onOpenRenumberFootnotes()
+                }}
+              >
+                重排编号…
+              </Button>
+            ) : null}
+            <Button variant="ghost" size="sm" type="button" onClick={() => setPopover(null)}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" type="submit">
+              插入脚注
+            </Button>
+          </div>
+          {footnoteInsertError ? <p className="wysiwyg-popover-error">{footnoteInsertError}</p> : null}
+        </form>
+      ) : null}
+
       {popover === 'link' ? (
         <form className="wysiwyg-popover" onSubmit={submitLink}>
           <label className="wysiwyg-popover-field">
@@ -1484,7 +2734,7 @@ export function WysiwygPane({
         </form>
       ) : null}
 
-      {popover === 'image' ? (
+      {popover === 'image' || popover === 'replace-image' ? (
         <div className="wysiwyg-popover wysiwyg-image-popover">
           {bookImages.length === 0 ? (
             <p className="wysiwyg-popover-note">
@@ -1492,15 +2742,53 @@ export function WysiwygPane({
             </p>
           ) : (
             <>
-              <label className="wysiwyg-popover-field">
-                <span>替代文本（alt）</span>
-                <input
-                  type="text"
-                  placeholder="留空则使用文件名"
-                  value={insertAltDraft}
-                  onChange={(event) => setInsertAltDraft(event.target.value)}
-                />
-              </label>
+              {popover === 'replace-image' ? (
+                <p className="wysiwyg-popover-note">点击一张书内图片替换当前选中图片：</p>
+              ) : (
+                <>
+                  <label className="wysiwyg-popover-field">
+                    <span>替代文本（alt）</span>
+                    <input
+                      type="text"
+                      placeholder="留空则使用文件名"
+                      value={insertAltDraft}
+                      onChange={(event) => setInsertAltDraft(event.target.value)}
+                    />
+                  </label>
+                  <div className="image-popover-options">
+                    <label className="image-caption-toggle">
+                      <input
+                        type="checkbox"
+                        checked={insertWithCaption}
+                        onChange={(event) => setInsertWithCaption(event.target.checked)}
+                      />
+                      <span>带图注 &lt;figure&gt;</span>
+                    </label>
+                    <select
+                      aria-label="图片宽度预设"
+                      value={insertWidthClass}
+                      onChange={(event) => setInsertWidthClass(event.target.value as ImageWidthClass | '')}
+                    >
+                      <option value="">原始宽度</option>
+                      <option value="img-w100">通栏 100%</option>
+                      <option value="img-w80">居中 80%</option>
+                      <option value="img-w60">居中 60%</option>
+                      <option value="img-w40">居中 40%</option>
+                    </select>
+                  </div>
+                  {insertWithCaption ? (
+                    <label className="wysiwyg-popover-field">
+                      <span>图注文字（figcaption）</span>
+                      <input
+                        type="text"
+                        placeholder="例如 图 1-1 示意图"
+                        value={insertCaptionDraft}
+                        onChange={(event) => setInsertCaptionDraft(event.target.value)}
+                      />
+                    </label>
+                  ) : null}
+                </>
+              )}
               <div className="wysiwyg-image-grid">
                 {bookImages.map((item) => (
                   <button
@@ -1537,6 +2825,82 @@ export function WysiwygPane({
                 切到代码
               </Button>
             </>
+          ) : context.kind === 'footnote' ? (
+            <form className="wysiwyg-context-footnote" onSubmit={handleSaveFootnoteBody}>
+              <Asterisk size={13} strokeWidth={1.9} aria-hidden="true" />
+              <span className="wysiwyg-context-badge">脚注 {context.label}</span>
+              {context.editableInChapter ? (
+                <>
+                  <input
+                    type="text"
+                    aria-label="脚注正文内容"
+                    placeholder="输入脚注正文…"
+                    value={footnoteEditDraft}
+                    onChange={(event) => setFootnoteEditDraft(event.target.value)}
+                  />
+                  <Button variant="secondary" size="sm" type="submit" disabled={!footnoteEditDraft.trim()}>
+                    保存注释
+                  </Button>
+                  <Button variant="ghost" size="sm" type="button" onClick={handleJumpToFootnoteDef}>
+                    <ArrowDownToLine size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span>跳到文末</span>
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <span className="wysiwyg-context-label wysiwyg-context-mono" title={context.href}>
+                    跨章/外部注释 · {context.href}
+                  </span>
+                  {resolvedTarget && onNavigateLink ? (
+                    <Button variant="secondary" size="sm" type="button" onClick={() => onNavigateLink(resolvedTarget)}>
+                      <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
+                      <span>打开目标</span>
+                    </Button>
+                  ) : null}
+                </>
+              )}
+              <Popover.Root
+                open={footnoteRemoveOpen}
+                onOpenChange={(open) => {
+                  setFootnoteRemoveOpen(open)
+                  if (open) setFootnoteRemoveAlsoDef(false)
+                }}
+              >
+                <Popover.Trigger asChild>
+                  <Button variant="ghost" className="btn-danger-ghost" size="sm" type="button">
+                    <Trash2 size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span>移除引用</span>
+                  </Button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="code-popover footnote-remove-popover" sideOffset={6} collisionPadding={12} align="end">
+                    <div className="code-popover-form">
+                      <p className="code-popover-note">
+                        将移除正文中的脚注上标引用 {context.label}，默认保留文末注释正文以免误删。
+                      </p>
+                      {context.editableInChapter ? (
+                        <label className="image-caption-toggle">
+                          <input
+                            type="checkbox"
+                            checked={footnoteRemoveAlsoDef}
+                            onChange={(event) => setFootnoteRemoveAlsoDef(event.target.checked)}
+                          />
+                          <span>同时删除对应脚注正文</span>
+                        </label>
+                      ) : null}
+                      <div className="code-popover-actions">
+                        <Button variant="ghost" size="sm" type="button" onClick={() => setFootnoteRemoveOpen(false)}>
+                          取消
+                        </Button>
+                        <Button variant="danger" size="sm" type="button" onClick={handleRemoveFootnote}>
+                          确认移除
+                        </Button>
+                      </div>
+                    </div>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            </form>
           ) : context.kind === 'link' ? (
             <>
               <Link2 size={13} strokeWidth={1.75} aria-hidden="true" />
@@ -1562,6 +2926,74 @@ export function WysiwygPane({
               <span className="wysiwyg-context-label wysiwyg-context-mono" title={context.src}>
                 {context.src}
               </span>
+              {context.metaLabel ? (
+                <span className="wysiwyg-image-meta">{context.metaLabel}</span>
+              ) : null}
+              <div className="wysiwyg-width-pills" role="group" aria-label="图片宽度预设">
+                <button
+                  type="button"
+                  className={`wysiwyg-width-pill${context.widthClass === null ? ' on' : ''}`}
+                  onClick={() => handleSetImageWidth(null)}
+                >
+                  原始
+                </button>
+                {IMAGE_WIDTH_CLASSES.map((cls) => (
+                  <button
+                    key={cls}
+                    type="button"
+                    className={`wysiwyg-width-pill${context.widthClass === cls ? ' on' : ''}`}
+                    onClick={() => handleSetImageWidth(cls)}
+                  >
+                    {cls.replace('img-w', '')}%
+                  </button>
+                ))}
+              </div>
+              <Popover.Root open={captionPopoverOpen} onOpenChange={setCaptionPopoverOpen}>
+                <Popover.Trigger asChild>
+                  <Button variant="ghost" size="sm" type="button">
+                    <Captions size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span>{context.hasFigure ? '编辑图注' : '添加图注'}</span>
+                  </Button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="code-popover" sideOffset={6} collisionPadding={12} align="start">
+                    <form className="code-popover-form" onSubmit={handleSaveImageCaption}>
+                      <label className="panel-field">
+                        <span>图注（&lt;figcaption&gt;）</span>
+                        <input
+                          autoFocus
+                          type="text"
+                          placeholder="输入图片说明文字"
+                          value={captionDraft}
+                          onChange={(event) => setCaptionDraft(event.target.value)}
+                        />
+                      </label>
+                      <div className="code-popover-actions">
+                        {context.hasFigure ? (
+                          <Button variant="ghost" size="sm" type="button" onClick={handleRemoveImageCaption}>
+                            移除图注
+                          </Button>
+                        ) : null}
+                        <Button variant="ghost" size="sm" type="button" onClick={() => setCaptionPopoverOpen(false)}>
+                          取消
+                        </Button>
+                        <Button variant="primary" size="sm" type="submit">
+                          保存图注
+                        </Button>
+                      </div>
+                    </form>
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                onClick={() => setPopover('replace-image')}
+              >
+                <RefreshCw size={12} strokeWidth={1.75} aria-hidden="true" />
+                <span>更换图片</span>
+              </Button>
               <input
                 type="text"
                 aria-label="图片替代文本"

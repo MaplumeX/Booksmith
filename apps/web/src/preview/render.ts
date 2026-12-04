@@ -182,6 +182,7 @@ function getReaderPalette(theme: 'light' | 'dark'): ReaderThemePalette {
 function buildSharedOverlayCss(palette: ReaderThemePalette, scopePrefix = ''): string {
   const imgSelector = scopePrefix ? `${scopePrefix} img[data-missing="true"]` : 'img[data-missing="true"]'
   const hrSelector = scopePrefix ? `${scopePrefix} hr.sigil_split_marker` : 'hr.sigil_split_marker'
+  const pageBreakSelector = scopePrefix ? `${scopePrefix} div.page-break` : 'div.page-break'
   const missingBorder = scopePrefix ? palette.borderStrong : palette.border
 
   return `${imgSelector} {
@@ -214,6 +215,30 @@ ${hrSelector}::after {
   color: ${palette.link};
   font-family: system-ui, -apple-system, sans-serif;
   font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+${pageBreakSelector} {
+  position: relative;
+  height: 0;
+  margin: 18px 0;
+  border: 0;
+  border-top: 1px dashed ${palette.borderStrong};
+  overflow: visible;
+}
+${pageBreakSelector}::after {
+  content: "分页符";
+  position: absolute;
+  top: -9px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 8px;
+  border-radius: 999px;
+  background: ${palette.bg};
+  border: 1px solid ${palette.border};
+  color: ${palette.muted};
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 10px;
   font-weight: 500;
   line-height: 16px;
 }
@@ -400,6 +425,46 @@ ${isEditable ? '' : '  margin: 0;\n  padding: 20px 24px;\n'}}
   padding: 0 0.2em;
   border-radius: 3px;
 }
+:where(del) {
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+:where(ruby rt) {
+  font-size: 0.6em;
+  color: ${p.textSecondary};
+}
+:where(p.scene-break) {
+  margin: 1.5em 0;
+  text-align: center;
+  text-indent: 0;
+  letter-spacing: 0.4em;
+  color: ${p.muted};
+}
+/* Zero-specificity EPUB 3 footnote & endnote baseline styling. See ADR 2026-12-04-epub3-footnote-workflow. */
+:where(a[epub\\:type~="noteref"], a.noteref) {
+  text-decoration: none;
+  font-weight: 500;
+  padding: 0 0.08em;
+}
+:where(section[epub\\:type~="footnotes"], section.footnotes) {
+  margin-top: 2em;
+  padding-top: 0.9em;
+  border-top: 1px solid ${p.border};
+  font-size: 0.88em;
+  line-height: 1.62;
+  color: ${p.textSecondary};
+}
+:where(aside[epub\\:type~="footnote"], aside.footnote) {
+  margin: 0.45em 0;
+}
+:where(aside[epub\\:type~="footnote"] p, aside.footnote p) {
+  margin: 0.25em 0;
+}
+:where(a.footnote-backref) {
+  margin-right: 0.4em;
+  font-weight: 600;
+  text-decoration: none;
+}
 :where(math[display="block"]) {
   margin: 0.9em 0;
 }
@@ -476,6 +541,15 @@ body [data-booksmith-island][data-booksmith-selected="true"] {
 body [data-booksmith-selected="true"] {
   outline: 2px solid ${p.link} !important;
   outline-offset: 2px;
+}
+body a[epub\\:type~="noteref"],
+body a.noteref {
+  cursor: pointer;
+  border-radius: 3px;
+}
+body a[epub\\:type~="noteref"]:hover,
+body a.noteref:hover {
+  background: ${p.raised};
 }
 body p:empty::before {
   content: "\\200B";

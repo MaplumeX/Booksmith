@@ -2,17 +2,21 @@ import {
   CONTAINER_PATH,
   addManifestItem,
   addSpineDocument,
+  appendFontFaceToStylesheet,
   computeBatchSpineMove,
   countSplitMarkers,
   createBlankStylesheet,
   deleteFilesInBook,
   deleteUnusedResourcesInBook,
   duplicateChapterInBook,
+  ensureUtilityClasses,
+  extractCssClasses,
   findUnusedResources,
   formatCss,
   formatXhtml,
   getLinkedStylesheets,
   hasPageHistory,
+  insertFootnoteAtOffset,
   inspectBatchDelete,
   isProtectedArchivePath,
   browserXmlCodec,
@@ -22,15 +26,21 @@ import {
   initializeBookToc,
   isTextEntry,
   lintBook,
+  listBookFontPaths,
   listBookStylesheets,
+  listDocumentAnchors,
   mergeChaptersInBook,
   parsePackage,
+  probeImageDimensions,
   readNavToc,
   readNcxToc,
   rebaseTocHrefs,
   relativePath,
   renameFilesInBook,
+  renumberBookFootnotes,
+  renumberChapterFootnotes,
   reorderSpine,
+  scanChapterFootnotes,
   setManifestMediaType,
   resolvePath,
   SPLIT_MARKER_HTML,
@@ -46,18 +56,27 @@ import {
   type AgentProposal,
   type AgentProposalFile,
   type BatchDeleteInspection,
+  type CssClassInfo,
+  type CssPresetId,
   type EpubArchive,
   type EpubIssue,
   type EpubPackage,
+  type FontFaceOptions,
+  type FootnoteNumberStyle,
   type OpfMetaRow,
   type SearchFile,
   type TocEntry,
+  type UtilityClassKey,
 } from '@booksmith/core'
 import {
   AlertCircle,
   AlertTriangle,
+  AlignCenter,
+  AlignJustify,
   AlignLeft,
+  AlignRight,
   ArrowLeft,
+  Asterisk,
   Bold,
   Check,
   Code2,
@@ -72,6 +91,7 @@ import {
   History,
   ImagePlus,
   Italic,
+  ListOrdered,
   ListTree,
   Loader2,
   Merge,
@@ -83,8 +103,10 @@ import {
   ShieldCheck,
   Sparkles,
   Split,
+  Table2,
   Tags,
   Trash2,
+  Type,
   Undo2,
   X,
 } from 'lucide-react'
@@ -100,19 +122,27 @@ import {
 } from '../api/client'
 import {
   insertAnchorId,
+  insertBasicTableTag,
+  insertFigureImageTag,
   insertHorizontalRule,
   insertImageTag,
   insertLinkTag,
+  insertPageBreakTag,
   insertRawText,
+  insertRubyTag,
+  insertSceneBreakTag,
+  toggleBlockClassInCode,
   wrapBlockTag,
   wrapInlineTag,
   wrapList,
 } from '../editor/codeActions'
+import type { EpubCompletionData } from '../editor/epubCompletion'
 import { buildUniqueAssetTarget, defaultAltForAssetPath } from '../editor/pastedImage'
-import { formatShortcut, HEADING_SHORTCUTS, matchHeadingShortcut, type HeadingShortcutTag } from '../editor/shortcuts'
+import { ALIGN_SHORTCUTS, formatShortcut, HEADING_SHORTCUTS, matchHeadingShortcut, type HeadingShortcutTag } from '../editor/shortcuts'
 import { mediaTypeFromExtension, mediaTypeOf } from '../preview/render'
 import { spinePaths } from '../diff/document'
 import { navigate } from '../router'
+import { ALIGN_CLASSES, INDENT_CLASSES, type BlockTag } from '../editor/wysiwygDom'
 import {
   applyProposalToBook,
   collectDirtyTexts,
@@ -169,20 +199,23 @@ import type { ContextMenuEntry } from '../ui/ContextMenu'
 import { Dialog } from '../ui/Dialog'
 import { EmptyState } from '../ui/EmptyState'
 import { FileTree, type FileTreeSelectionRemap } from '../ui/FileTree'
+import { FontFaceDialog } from '../ui/FontFaceDialog'
 import { LinkStylesheetsDialog } from '../ui/LinkStylesheetsDialog'
 import { MediaPane } from '../ui/MediaPane'
 import { PreviewPane } from '../ui/PreviewPane'
 import { ProposalReviewPane } from '../ui/ProposalReviewPane'
+import { RenumberFootnotesDialog, type RenumberFootnoteTarget } from '../ui/RenumberFootnotesDialog'
 import { MetadataPanel } from '../ui/MetadataPanel'
 import { SearchPanel } from '../ui/SearchPanel'
 import { SettingsDialog, type SettingsTab } from '../ui/SettingsDialog'
+import { StylesheetRequiredDialog } from '../ui/StylesheetRequiredDialog'
 import { TocPanel } from '../ui/TocPanel'
 import type { NavigateTarget, RevealTarget } from '../ui/CodePane'
 import { StatusBar } from '../ui/StatusBar'
 import { TabBar, type EditorViewMode } from '../ui/TabBar'
 import { UnusedResourcesDialog } from '../ui/UnusedResourcesDialog'
 import { VersionHistory } from '../ui/VersionHistory'
-import { WysiwygPane, type WysiwygShortcut } from '../ui/WysiwygPane'
+import { WysiwygPane, type WysiwygLayoutAction, type WysiwygShortcut } from '../ui/WysiwygPane'
 
 type LoadState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready' }
 type NavIslandTab = 'files' | 'toc'
@@ -443,7 +476,7 @@ export function Editor({ bookId }: { bookId: string }) {
   const [draftSavedAt, setDraftSavedAt] = useState<number | null>(null)
   const [serverIssues, setServerIssues] = useState<EpubIssue[]>([])
   /** Bumped when a form writes into an already-dirty file: the dirty set cannot signal that. */
-  const [, setRevision] = useState(0)
+  const [revision, setRevision] = useState(0)
   const [renaming, setRenaming] = useState<{ path: string; value: string; error: string | null } | null>(null)
   const [batchRenamePaths, setBatchRenamePaths] = useState<string[] | null>(null)
   const [deleting, setDeleting] = useState<BatchDeleteInspection | null>(null)
@@ -471,7 +504,8 @@ export function Editor({ bookId }: { bookId: string }) {
   const [editorMode, setEditorMode] = useState<EditorViewMode>(() => getSettings().defaultEditorMode)
   const [externalResetVersion, setExternalResetVersion] = useState(0)
   const wysiwygFlushRef = useRef<(() => void) | null>(null)
-  const wysiwygBlockRef = useRef<((tag: HeadingShortcutTag) => void) | null>(null)
+  const wysiwygBlockRef = useRef<((tag: BlockTag) => void) | null>(null)
+  const wysiwygLayoutRef = useRef<((action: WysiwygLayoutAction) => void) | null>(null)
   const applyHeadingLevelRef = useRef<(tag: HeadingShortcutTag) => void>(() => {})
   const canApplyHeadingRef = useRef(false)
   const codePaneHandleRef = useRef<CodePaneHandle | null>(null)
@@ -480,8 +514,19 @@ export function Editor({ bookId }: { bookId: string }) {
   const [structureToast, setStructureToast] = useState<{ id: number; message: string; canUndo: boolean } | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [stylesheetTargets, setStylesheetTargets] = useState<string[] | null>(null)
+  const [fontFaceDialog, setFontFaceDialog] = useState<{ open: boolean; initialFont: string | null }>({
+    open: false,
+    initialFont: null,
+  })
+  const [pendingCssPrompt, setPendingCssPrompt] = useState<{
+    chapterPath: string
+    keys: UtilityClassKey[]
+    actionLabel: string
+    onReady: () => void
+  } | null>(null)
   const [unusedDialogOpen, setUnusedDialogOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [renumberDialogTarget, setRenumberDialogTarget] = useState<RenumberFootnoteTarget | null>(null)
   const [searchSeedQuery, setSearchSeedQuery] = useState('')
   const [agentProfiles, setAgentProfiles] = useState<AgentProfileDto[]>([])
   const [agentProfilesLoading, setAgentProfilesLoading] = useState(true)
@@ -1281,6 +1326,111 @@ export function Editor({ bookId }: { bookId: string }) {
     [applyStructureMutation, pushStructureUndo],
   )
 
+  const handleInsertFootnoteInCode = useCallback(
+    (bodyText: string, style: FootnoteNumberStyle = 'bracket'): boolean => {
+      const path = activeRef.current
+      if (!path) return false
+      return Boolean(
+        codePaneHandleRef.current?.applyTransform((doc, _from, to) => {
+          try {
+            const res = insertFootnoteAtOffset(doc, { offset: to, bodyText, style })
+            const insertedIdx = res.xhtml.indexOf(`id="${res.refId}"`)
+            const anchor = insertedIdx >= 0 ? insertedIdx : to
+            return {
+              from: 0,
+              to: doc.length,
+              insert: res.xhtml,
+              selection: { anchor },
+            }
+          } catch {
+            return null
+          }
+        }),
+      )
+    },
+    [],
+  )
+
+  const openRenumberFootnotesDialog = useCallback((initialTarget: RenumberFootnoteTarget) => {
+    wysiwygFlushRef.current?.()
+    setRenumberDialogTarget(initialTarget)
+  }, [])
+
+  const handleRenumberFootnotes = useCallback(
+    ({ target, style }: { target: RenumberFootnoteTarget; style: FootnoteNumberStyle }) => {
+      wysiwygFlushRef.current?.()
+      const current = bookRef.current
+      const path = activeRef.current
+      if (!current) return
+
+      const workingFiles = new Map(texts.current)
+      const nextArchive: EpubArchive = {
+        order: [...current.archive.order],
+        entries: new Map(current.archive.entries),
+      }
+
+      if (target === 'chapter' && path) {
+        const prev = workingFiles.get(path)
+        if (prev === undefined) return
+        const res = renumberChapterFootnotes(prev, { style, chapterPath: path })
+        if (res.xhtml === prev) {
+          showToast('当前章脚注编号已是目标风格', false)
+          return
+        }
+        workingFiles.set(path, res.xhtml)
+        const label = `重排本章 ${res.footnoteCount} 处脚注编号`
+        pushStructureUndo(label, current)
+        const nextBook = reconcileBookAfterStructure(current, workingFiles, nextArchive, current.pkg)
+        applyStructureMutation(label, nextBook, workingFiles)
+        return
+      }
+
+      const res = renumberBookFootnotes({
+        files: workingFiles,
+        pkg: current.pkg,
+        archive: nextArchive,
+        style,
+        scope: target === 'per-chapter' ? 'per-chapter' : 'book',
+      })
+      if (res.changedPaths.length === 0) {
+        showToast('全书脚注编号已是目标风格', false)
+        return
+      }
+      const label = `重排全书 ${res.totalFootnotes} 处脚注（涉及 ${res.changedPaths.length} 章）`
+      pushStructureUndo(label, current)
+      const nextBook = reconcileBookAfterStructure(current, res.files, nextArchive, current.pkg)
+      applyStructureMutation(label, nextBook, res.files)
+    },
+    [applyStructureMutation, pushStructureUndo, showToast],
+  )
+
+  const footnoteDialogStats = useMemo(() => {
+    if (!renumberDialogTarget || !book) {
+      return { chapterCount: 0, bookCount: 0, bookChapterCount: 0 }
+    }
+    let chapterCount = 0
+    if (active && texts.current.has(active)) {
+      chapterCount = scanChapterFootnotes(texts.current.get(active)!, active).length
+    }
+    const manifestById = new Map(book.pkg.manifest.map((item) => [item.id, item]))
+    let bookCount = 0
+    let bookChapterCount = 0
+    const seen = new Set<string>()
+    for (const idref of book.pkg.spine) {
+      const item = manifestById.get(idref)
+      if (!item || seen.has(item.path)) continue
+      seen.add(item.path)
+      const xhtml = texts.current.get(item.path)
+      if (!xhtml) continue
+      const count = scanChapterFootnotes(xhtml, item.path).length
+      if (count > 0) {
+        bookCount += count
+        bookChapterCount += 1
+      }
+    }
+    return { chapterCount, bookCount, bookChapterCount }
+  }, [renumberDialogTarget, book, active, revision])
+
   const handleInsertSplitMarker = useCallback(() => {
     const path = activeRef.current
     if (!path || !isPreviewable(path)) return
@@ -1425,7 +1575,7 @@ export function Editor({ bookId }: { bookId: string }) {
   )
 
   const handleCreateStylesheet = useCallback(
-    (filename?: string, openTab = true): { path: string } | { error: string } => {
+    (filename?: string, openTab = true, preset?: CssPresetId): { path: string } | { error: string } => {
       const current = bookRef.current
       if (!current) return { error: '书籍尚未就绪' }
       try {
@@ -1434,6 +1584,7 @@ export function Editor({ bookId }: { bookId: string }) {
           pkg: current.pkg,
           archive: current.archive,
           filename,
+          preset,
           codec: browserXmlCodec,
         })
         const label = `已新建样式表 ${basename(result.createdPath)}`
@@ -1479,6 +1630,64 @@ export function Editor({ bookId }: { bookId: string }) {
       applyStructureMutation(label, nextBook, result.files)
     },
     [applyStructureMutation, pushStructureUndo],
+  )
+
+  /** Updates a CSS file's text + live archive entry without reloading the active WYSIWYG iframe. */
+  const writeCssFileInPlace = useCallback(
+    (cssPath: string, nextCss: string) => {
+      const encoded = encoder.encode(nextCss)
+      setBook((prev) => {
+        if (!prev) return prev
+        const nextEntries = new Map(prev.archive.entries)
+        nextEntries.set(cssPath, encoded)
+        const nextArchive: EpubArchive = { order: prev.archive.order, entries: nextEntries }
+        const nextBook: LoadedBook = { ...prev, archive: nextArchive }
+        bookRef.current = nextBook
+        return nextBook
+      })
+      handleChange(cssPath, nextCss, { rerender: true })
+    },
+    [handleChange],
+  )
+
+  /**
+   * Ensures semantic utility class rules exist in the chapter's last linked local stylesheet.
+   * When the chapter has no linked CSS yet, opens `StylesheetRequiredDialog` instead of silently
+   * mutating OPF or `<head>`. See ADR 2026-12-04-editor-typesetting-and-style-workflow.
+   */
+  const ensureChapterUtilityClasses = useCallback(
+    (chapterPath: string, keys: UtilityClassKey[], actionLabel: string, onReady: () => void): boolean => {
+      const currentXhtml = texts.current.get(chapterPath) ?? ''
+      const linked = getLinkedStylesheets(currentXhtml, chapterPath).filter((p) => texts.current.has(p))
+      if (linked.length === 0) {
+        setPendingCssPrompt({ chapterPath, keys, actionLabel, onReady })
+        return false
+      }
+      const targetCss = linked[linked.length - 1]!
+      const currentCss = texts.current.get(targetCss) ?? ''
+      const ensured = ensureUtilityClasses(currentCss, keys)
+      if (ensured.addedClasses.length > 0) {
+        writeCssFileInPlace(targetCss, ensured.css)
+      }
+      return true
+    },
+    [writeCssFileInPlace],
+  )
+
+  const handleApplyFontFace = useCallback(
+    (options: FontFaceOptions): { added: boolean; error?: string } => {
+      const currentCss = texts.current.get(options.cssPath)
+      if (currentCss === undefined) return { added: false, error: `找不到样式表：${options.cssPath}` }
+      const result = appendFontFaceToStylesheet(currentCss, options)
+      if (result.added) {
+        writeCssFileInPlace(options.cssPath, result.css)
+        showToast(`已将 @font-face（${result.fontFamily}）写入 ${basename(options.cssPath)}`, false)
+      } else {
+        showToast(`${basename(options.cssPath)} 中已包含该字体声明`, false)
+      }
+      return { added: result.added }
+    },
+    [showToast, writeCssFileInPlace],
   )
 
   const handleCleanupUnusedResources = useCallback(
@@ -2409,12 +2618,62 @@ export function Editor({ bookId }: { bookId: string }) {
   for (const [entryPath, meta] of book.entryMeta) entrySizes.set(entryPath, meta.byteSize)
   const unusedResources = findUnusedResources(texts.current, book.pkg, book.archive, entrySizes)
   const bookStylesheets = listBookStylesheets(book.pkg, book.archive)
+  const bookFonts = listBookFontPaths(book.pkg, book.archive)
   const linkedByChapter = new Map<string, string[]>()
   if (stylesheetTargets) {
     for (const chPath of stylesheetTargets) {
       linkedByChapter.set(chPath, getLinkedStylesheets(texts.current.get(chPath) ?? '', chPath))
     }
   }
+  const activeLinkedStylesheets =
+    active && previewable ? getLinkedStylesheets(texts.current.get(active) ?? '', active) : []
+  const activeLinkedClassSet = new Set(activeLinkedStylesheets)
+  const activeLinkedClasses: CssClassInfo[] = []
+  const activeUnlinkedClasses: CssClassInfo[] = []
+  const seenLinkedNames = new Set<string>()
+  for (const cssPath of activeLinkedStylesheets) {
+    const cssText = texts.current.get(cssPath)
+    if (!cssText) continue
+    for (const entry of extractCssClasses(cssText, cssPath)) {
+      if (seenLinkedNames.has(entry.className)) continue
+      seenLinkedNames.add(entry.className)
+      activeLinkedClasses.push(entry)
+    }
+  }
+  const seenUnlinkedNames = new Set<string>()
+  for (const cssPath of bookStylesheets) {
+    if (activeLinkedClassSet.has(cssPath)) continue
+    const cssText = texts.current.get(cssPath)
+    if (!cssText) continue
+    for (const entry of extractCssClasses(cssText, cssPath)) {
+      if (seenLinkedNames.has(entry.className) || seenUnlinkedNames.has(entry.className)) continue
+      seenUnlinkedNames.add(entry.className)
+      activeUnlinkedClasses.push(entry)
+    }
+  }
+  const activeCompletionData: EpubCompletionData | null =
+    active && previewable
+      ? {
+          currentPath: active,
+          linkedClasses: activeLinkedClasses,
+          unlinkedClasses: activeUnlinkedClasses,
+          chapters: spinePaths(book.pkg).map((p) => ({
+            path: p,
+            relativeHref: relativePath(dirname(active), p),
+          })),
+          images: book.archive.order
+            .filter((p) => /\.(png|jpe?g|gif|webp|svg)$/i.test(p))
+            .map((p) => ({
+              path: p,
+              relativeHref: relativePath(dirname(active), p),
+            })),
+          anchorsForPath: (targetPath) => {
+            const xhtml = texts.current.get(targetPath)
+            if (!xhtml) return []
+            return listDocumentAnchors(xhtml, browserXmlCodec).map((a) => a.id)
+          },
+        }
+      : null
   const markerCounts = new Map<string, number>()
   for (const chPath of book.groups.find((g) => g.group === 'Text')?.paths ?? []) {
     const count = countSplitMarkers(texts.current.get(chPath) ?? '')
@@ -2605,11 +2864,19 @@ export function Editor({ bookId }: { bookId: string }) {
       id: 'cmd-link-css',
       group: '章节与结构',
       label: '为当前章关联样式表…',
-      keywords: 'link stylesheet css 关联 样式表',
+      keywords: 'link stylesheet css 关联 样式表 预设',
       icon: <FileCode2 size={14} strokeWidth={1.7} />,
       disabled: !active || !previewable,
       disabledReason: '仅 XHTML 章节可关联样式表',
       onSelect: () => active && setStylesheetTargets([active]),
+    },
+    {
+      id: 'cmd-font-face',
+      group: '章节与结构',
+      label: '生成 @font-face 字体声明…',
+      keywords: 'font face css 字体 嵌入 声明',
+      icon: <Type size={14} strokeWidth={1.7} />,
+      onSelect: () => setFontFaceDialog({ open: true, initialFont: bookFonts[0] ?? null }),
     },
     {
       id: 'cmd-undo-structure',
@@ -2645,6 +2912,129 @@ export function Editor({ bookId }: { bookId: string }) {
       disabled: !canFormatActive,
       disabledReason: showWysiwyg ? '请先切回代码模式再格式化' : '当前文件类型不支持格式化',
       onSelect: handleFormatDocument,
+    },
+    ...ALIGN_SHORTCUTS.map(
+      ({ key, spec, label }): CommandItem => ({
+        id: `cmd-align-${key}`,
+        group: '代码编辑',
+        label: `段落设为${label}`,
+        keywords: `align ${key} ${label} 对齐 排版`,
+        shortcut: formatShortcut(spec),
+        icon:
+          key === 'align-center' ? (
+            <AlignCenter size={14} strokeWidth={1.7} />
+          ) : key === 'align-right' ? (
+            <AlignRight size={14} strokeWidth={1.7} />
+          ) : key === 'align-justify' ? (
+            <AlignJustify size={14} strokeWidth={1.7} />
+          ) : (
+            <AlignLeft size={14} strokeWidth={1.7} />
+          ),
+        disabled: !active || !previewable || !editable,
+        disabledReason: '仅 XHTML 章节支持段落对齐',
+        onSelect: () => {
+          if (!active) return
+          if (showWysiwyg) {
+            wysiwygLayoutRef.current?.({ kind: 'align', align: key })
+            return
+          }
+          const apply = () => {
+            codePaneHandleRef.current?.applyTransform((doc, from, to) =>
+              toggleBlockClassInCode(doc, from, to, key, ALIGN_CLASSES),
+            )
+          }
+          if (ensureChapterUtilityClasses(active, [key], label, apply)) apply()
+        },
+      }),
+    ),
+    {
+      id: 'cmd-noindent',
+      group: '代码编辑',
+      label: '切换取消首行缩进 (.noindent)',
+      keywords: 'noindent indent 缩进 首行',
+      icon: <AlignLeft size={14} strokeWidth={1.7} />,
+      disabled: !active || !previewable || !editable,
+      disabledReason: '仅 XHTML 章节支持缩进样式',
+      onSelect: () => {
+        if (!active) return
+        if (showWysiwyg) {
+          wysiwygLayoutRef.current?.({ kind: 'indent', indent: 'noindent' })
+          return
+        }
+        const apply = () => {
+          codePaneHandleRef.current?.applyTransform((doc, from, to) =>
+            toggleBlockClassInCode(doc, from, to, 'noindent', INDENT_CLASSES),
+          )
+        }
+        if (ensureChapterUtilityClasses(active, ['noindent'], '取消首行缩进', apply)) apply()
+      },
+    },
+    {
+      id: 'cmd-page-break',
+      group: '代码编辑',
+      label: '插入强制分页符',
+      keywords: 'page break 分页 换页',
+      icon: <SeparatorHorizontal size={14} strokeWidth={1.7} />,
+      disabled: !active || !previewable || !editable,
+      disabledReason: '仅 XHTML 章节支持插入分页符',
+      onSelect: () => {
+        if (!active) return
+        if (showWysiwyg) {
+          wysiwygLayoutRef.current?.({ kind: 'page-break' })
+          return
+        }
+        const apply = () => {
+          codePaneHandleRef.current?.applyTransform((doc, from, to) => insertPageBreakTag(doc, from, to))
+        }
+        if (ensureChapterUtilityClasses(active, ['page-break'], '强制分页', apply)) apply()
+      },
+    },
+    {
+      id: 'cmd-insert-table',
+      group: '代码编辑',
+      label: '插入基础表格骨架 (3×3)',
+      keywords: 'table 表格 插入 骨架',
+      icon: <Table2 size={14} strokeWidth={1.7} />,
+      disabled: !active || !previewable || !editable || showWysiwyg,
+      disabledReason: showWysiwyg ? '请切回代码模式插入表格骨架' : '仅 XHTML 章节支持插入表格',
+      onSelect: () =>
+        codePaneHandleRef.current?.applyTransform((doc, from, to) => insertBasicTableTag(doc, from, to)),
+    },
+    {
+      id: 'cmd-insert-footnote',
+      group: '代码编辑',
+      label: '插入 EPUB 3 脚注',
+      keywords: 'footnote endnote noteref 脚注 尾注 注释 插入',
+      icon: <Asterisk size={14} strokeWidth={1.8} />,
+      disabled: !active || !previewable || !editable,
+      disabledReason: '仅 XHTML 章节支持插入脚注',
+      onSelect: () => {
+        if (showWysiwyg) {
+          wysiwygLayoutRef.current?.({ kind: 'footnote' })
+          return
+        }
+        if (!handleInsertFootnoteInCode('请在此输入脚注正文', 'bracket')) {
+          showToast('请先将光标移至 <body> 正文区域再插入脚注', false)
+        }
+      },
+    },
+    {
+      id: 'cmd-renumber-chapter-footnotes',
+      group: '书籍工具',
+      label: '重排本章脚注编号…',
+      keywords: 'footnote renumber style 脚注 重排 编号 风格 本章',
+      icon: <ListOrdered size={14} strokeWidth={1.7} />,
+      disabled: !active || !previewable || !editable,
+      disabledReason: '仅 XHTML 章节支持单章重排脚注',
+      onSelect: () => openRenumberFootnotesDialog('chapter'),
+    },
+    {
+      id: 'cmd-renumber-book-footnotes',
+      group: '书籍工具',
+      label: '重排全书脚注编号…',
+      keywords: 'footnote renumber book continuous style 脚注 全书 重排 编号 连续 风格',
+      icon: <ListOrdered size={14} strokeWidth={1.7} />,
+      onSelect: () => openRenumberFootnotesDialog('book'),
     },
     {
       id: 'cmd-wrap-strong',
@@ -3079,6 +3469,10 @@ export function Editor({ bookId }: { bookId: string }) {
                   if ('error' in res) setSaveError(res.error)
                   setTreeOpen(false)
                 }}
+                onCreateFontFace={(fontPath) => {
+                  setFontFaceDialog({ open: true, initialFont: fontPath })
+                  setTreeOpen(false)
+                }}
                 onDuplicate={(path) => {
                   handleDuplicateChapter(path)
                   setTreeOpen(false)
@@ -3251,6 +3645,36 @@ export function Editor({ bookId }: { bookId: string }) {
                       onWrapList={(tag) =>
                         codePaneHandleRef.current?.applyTransform((doc, from, to) => wrapList(doc, from, to, tag))
                       }
+                      onInsertRuby={(rtText) =>
+                        Boolean(
+                          codePaneHandleRef.current?.applyTransform((doc, from, to) =>
+                            insertRubyTag(doc, from, to, rtText),
+                          ),
+                        )
+                      }
+                      onToggleUtilityClass={(key, label, exclusiveGroup) => {
+                        const apply = () => {
+                          codePaneHandleRef.current?.applyTransform((doc, from, to) =>
+                            toggleBlockClassInCode(doc, from, to, key, exclusiveGroup),
+                          )
+                        }
+                        if (ensureChapterUtilityClasses(active, [key], label, apply)) apply()
+                      }}
+                      onInsertSceneBreak={() => {
+                        const apply = () => {
+                          codePaneHandleRef.current?.applyTransform((doc, from, to) => insertSceneBreakTag(doc, from, to))
+                        }
+                        if (ensureChapterUtilityClasses(active, ['scene-break'], '场景分节符', apply)) apply()
+                      }}
+                      onInsertPageBreak={() => {
+                        const apply = () => {
+                          codePaneHandleRef.current?.applyTransform((doc, from, to) => insertPageBreakTag(doc, from, to))
+                        }
+                        if (ensureChapterUtilityClasses(active, ['page-break'], '强制分页', apply)) apply()
+                      }}
+                      onInsertBasicTable={() =>
+                        codePaneHandleRef.current?.applyTransform((doc, from, to) => insertBasicTableTag(doc, from, to))
+                      }
                       onInsertAnchorId={(id) =>
                         Boolean(
                           codePaneHandleRef.current?.applyTransform((doc, from, to) =>
@@ -3265,13 +3689,26 @@ export function Editor({ bookId }: { bookId: string }) {
                           ),
                         )
                       }
-                      onInsertImage={(src, alt) =>
-                        Boolean(
+                      onInsertFootnote={handleInsertFootnoteInCode}
+                      onOpenRenumberFootnotes={() => openRenumberFootnotesDialog('chapter')}
+                      onInsertImage={(src, alt, opts) => {
+                        if (opts?.withCaption) {
+                          const keys: UtilityClassKey[] = ['figure-block']
+                          if (opts.widthClass) keys.push(opts.widthClass)
+                          const apply = () => {
+                            codePaneHandleRef.current?.applyTransform((doc, from, to) =>
+                              insertFigureImageTag(doc, from, to, src, alt, opts.caption, opts.widthClass ?? undefined),
+                            )
+                          }
+                          if (ensureChapterUtilityClasses(active, keys, '插入带图注插图', apply)) apply()
+                          return true
+                        }
+                        return Boolean(
                           codePaneHandleRef.current?.applyTransform((doc, from, to) =>
                             insertImageTag(doc, from, to, src, alt),
                           ),
                         )
-                      }
+                      }}
                       onInsertHr={() =>
                         codePaneHandleRef.current?.applyTransform((doc, from, to) => insertHorizontalRule(doc, from, to))
                       }
@@ -3291,6 +3728,7 @@ export function Editor({ bookId }: { bookId: string }) {
                     wordWrap={settings.codeWordWrap}
                     syncMode={canWysiwyg ? 'transaction' : 'reset'}
                     resetVersion={externalResetVersion}
+                    completionData={activeCompletionData}
                     contextMenuItems={codeContextItems}
                     onNavigate={navigateTo}
                     onSelectionChange={(text, range) =>
@@ -3318,10 +3756,17 @@ export function Editor({ bookId }: { bookId: string }) {
                       archive={book.archive}
                       pkg={book.pkg}
                       resolveAsset={resolveAsset}
+                      linkedClasses={activeLinkedClasses}
+                      unlinkedClasses={activeUnlinkedClasses}
                       externalVersion={externalResetVersion}
                       revealFragment={revealFragment}
                       flushRef={wysiwygFlushRef}
                       blockActionRef={wysiwygBlockRef}
+                      layoutActionRef={wysiwygLayoutRef}
+                      onEnsureUtilityClasses={(keys, actionLabel, onReady) =>
+                        ensureChapterUtilityClasses(active, keys, actionLabel, onReady)
+                      }
+                      onOpenRenumberFootnotes={() => openRenumberFootnotesDialog('chapter')}
                       onChange={(value) => handleChange(active, value, { rerender: true })}
                       onSwitchToCode={() => switchMode('code')}
                       onNavigateLink={navigateTo}
@@ -3583,7 +4028,58 @@ export function Editor({ bookId }: { bookId: string }) {
         onApply={(delta) => {
           if (stylesheetTargets) handleApplyStylesheets(stylesheetTargets, delta)
         }}
-        onCreateStylesheet={(filename) => handleCreateStylesheet(filename, false)}
+        onCreateStylesheet={(filename, preset) => handleCreateStylesheet(filename, false, preset)}
+      />
+
+      <FontFaceDialog
+        open={fontFaceDialog.open}
+        onOpenChange={(openState) => setFontFaceDialog((cur) => ({ ...cur, open: openState }))}
+        fonts={bookFonts}
+        stylesheets={bookStylesheets}
+        initialFontPath={fontFaceDialog.initialFont}
+        initialStylesheetPath={activeLinkedStylesheets[activeLinkedStylesheets.length - 1] ?? bookStylesheets[0] ?? null}
+        onApply={handleApplyFontFace}
+        onCreateStylesheet={() => handleCreateStylesheet(undefined, false, 'modern-zh')}
+      />
+
+      <StylesheetRequiredDialog
+        open={pendingCssPrompt !== null}
+        onOpenChange={(openState) => {
+          if (!openState) setPendingCssPrompt(null)
+        }}
+        chapterPath={pendingCssPrompt?.chapterPath ?? ''}
+        actionLabel={pendingCssPrompt?.actionLabel ?? ''}
+        existingStylesheets={bookStylesheets}
+        chapterCount={spineOrder.length}
+        onCreatePresetAndLink={(preset, applyToAll) => {
+          const req = pendingCssPrompt
+          if (!req) return
+          const created = handleCreateStylesheet(undefined, false, preset)
+          if ('error' in created) {
+            setSaveError(created.error)
+            return
+          }
+          const targets = applyToAll ? spineOrder : [req.chapterPath]
+          handleApplyStylesheets(targets, { add: [created.path], remove: [] })
+          const currentCss = texts.current.get(created.path) ?? ''
+          const ensured = ensureUtilityClasses(currentCss, req.keys)
+          if (ensured.addedClasses.length > 0) {
+            writeCssFileInPlace(created.path, ensured.css)
+          }
+          window.setTimeout(() => req.onReady(), 60)
+        }}
+        onLinkExisting={(cssPath, applyToAll) => {
+          const req = pendingCssPrompt
+          if (!req) return
+          const targets = applyToAll ? spineOrder : [req.chapterPath]
+          handleApplyStylesheets(targets, { add: [cssPath], remove: [] })
+          const currentCss = texts.current.get(cssPath) ?? ''
+          const ensured = ensureUtilityClasses(currentCss, req.keys)
+          if (ensured.addedClasses.length > 0) {
+            writeCssFileInPlace(cssPath, ensured.css)
+          }
+          window.setTimeout(() => req.onReady(), 60)
+        }}
       />
 
       <UnusedResourcesDialog
@@ -3635,6 +4131,20 @@ export function Editor({ bookId }: { bookId: string }) {
         open={commandPaletteOpen}
         onOpenChange={setCommandPaletteOpen}
         commands={paletteCommands}
+      />
+
+      <RenumberFootnotesDialog
+        open={renumberDialogTarget !== null}
+        initialTarget={renumberDialogTarget ?? 'book'}
+        hasActiveChapter={Boolean(active && previewable && editable)}
+        chapterTitle={active ? basename(active) : undefined}
+        chapterFootnoteCount={footnoteDialogStats.chapterCount}
+        bookFootnoteCount={footnoteDialogStats.bookCount}
+        bookChapterCount={footnoteDialogStats.bookChapterCount}
+        onOpenChange={(open) => {
+          if (!open) setRenumberDialogTarget(null)
+        }}
+        onApply={handleRenumberFootnotes}
       />
 
       <Dialog
