@@ -870,8 +870,8 @@ describe('AgentWorkspace enhanced book-editing toolkit (batch, structure, ergono
     expect(textView.ok).toBe(true)
     const textContent = (textView.data as { content: string }).content
     expect(textContent).toContain('[h1] 第一章')
-    expect(textContent).toContain('[公式]')
-    expect(textContent).toContain('[图片: 供需曲线图]')
+    expect(textContent).toContain('[公式: x]')
+    expect(textContent).toContain('[图片: EPUB/images/fig1.png | alt="供需曲线图"]')
     expect(textContent).toMatch(/^L\d+\|/m)
 
     // inspect_image probes PNG dimensions & referencedBy alt text, and returns SVG source
@@ -910,5 +910,268 @@ describe('AgentWorkspace enhanced book-editing toolkit (batch, structure, ergono
     expect(chunk2.ok).toBe(true)
     expect((chunk2.data as { lineTruncated?: boolean; content: string }).lineTruncated).toBe(false)
     expect((chunk2.data as { content: string }).content).toContain('</html>')
+  })
+
+  it('paginates minified single-line chapters in text view via blockOffset, enriches math/img markers, and adapts ask-mode hints', () => {
+    const { archive } = openEpub(createEmptyEpub({ title: '阅读体验测试书' }), codec.parse)
+    const ws = AgentWorkspace.fromArchive(archive, { codec, checkXml: strictCheckXml, now: FIXED_NOW })
+
+    // Rich formulas (TeX annotation, short MathML, long MathML fallback) and image path/alt combinations
+    const longMathVars = Array.from({ length: 30 }, (_, idx) => `<mi>x_${idx}</mi><mo>+</mo>`).join('')
+    const richXhtml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>公式与插图</title></head><body>',
+      '<h1>数理分析</h1>',
+      '<p>含 TeX 注解：<math><semantics><mfrac><mi>a</mi><mi>b</mi></mfrac><annotation encoding="application/x-tex">\\frac{a}{b}</annotation></semantics></math>。</p>',
+      '<p>短公式：<math><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math>。</p>',
+      `<p>长公式：<math>${longMathVars}<mi>z</mi></math>。</p>`,
+      '<p><img src="../images/fig-a.png" alt="图A"/> <img src="../images/fig-b.png"/> <img alt="仅说明"/></p>',
+      '</body></html>',
+    ].join('\n')
+    expect(ws.executeTool('write_file', { path: 'EPUB/text/ch001.xhtml', content: richXhtml }).ok).toBe(true)
+
+    const richText = ws.executeTool('read_file', { path: 'EPUB/text/ch001.xhtml', view: 'text' })
+    expect(richText.ok).toBe(true)
+    const richData = richText.data as { content: string; totalBlocks: number; nextBlockOffset: number | null }
+    expect(richData.content).toContain('[公式: \\frac{a}{b}]')
+    expect(richData.content).toContain('[公式: E = m c 2]')
+    expect(richData.content).toContain('长公式：[公式]。')
+    expect(richData.content).toContain('[图片: EPUB/images/fig-a.png | alt="图A"]')
+    expect(richData.content).toContain('[图片: EPUB/images/fig-b.png]')
+    expect(richData.content).toContain('[图片: 仅说明]')
+    expect(richData.nextBlockOffset).toBeNull()
+
+    // Single-line minified chapter with 25 paragraphs all on line 1 -> paginates cleanly via blockOffset with zero skipped blocks
+    const paragraphs = Array.from({ length: 25 }, (_, i) => `<p>第${String(i + 1).padStart(2, '0')}段：${'内容'.repeat(25)}</p>`).join('')
+    const singleLine = `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>压缩章</title></head><body>${paragraphs}</body></html>`
+    expect(ws.executeTool('write_file', { path: 'EPUB/text/ch001.xhtml', content: singleLine }).ok).toBe(true)
+
+    const collected: string[] = []
+    let nextOffset: number | null = 0
+    let pages = 0
+    let sawSameLineHint = false
+    while (nextOffset !== null && pages < 10) {
+      const page = ws.executeTool('read_file', {
+        path: 'EPUB/text/ch001.xhtml',
+        view: 'text',
+        maxChars: 500,
+        ...(pages > 0 ? { blockOffset: nextOffset } : {}),
+      })
+      expect(page.ok).toBe(true)
+      const data = page.data as {
+        startLine: number
+        endLine: number
+        totalBlocks: number
+        nextBlockOffset: number | null
+        truncated: boolean
+        hint?: string
+        content: string
+      }
+      expect(data.startLine).toBe(1)
+      expect(data.endLine).toBe(1)
+      expect(data.totalBlocks).toBe(25)
+      if (data.hint?.includes('blockOffset=')) sawSameLineHint = true
+      collected.push(...data.content.split('\n').filter(Boolean))
+      nextOffset = data.nextBlockOffset
+      pages += 1
+    }
+    expect(pages).toBeGreaterThan(1)
+    expect(sawSameLineHint).toBe(true)
+    expect(collected).toHaveLength(25)
+    expect(collected[0]).toContain('第01段')
+    expect(collected[24]).toContain('第25段')
+
+    // Read-only workspace (ask mode) avoids suggesting unavailable `format_file` on oversized lines
+    const giantLine = `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>长</title></head><body><p>${'文'.repeat(30_000)}</p></body></html>`
+    const roWs = AgentWorkspace.fromArchive(archive, {
+      codec,
+      checkXml: strictCheckXml,
+      now: FIXED_NOW,
+      readOnly: true,
+      overlay: { dirtyTexts: { 'EPUB/text/ch001.xhtml': giantLine } },
+    })
+    const roChunk = roWs.executeTool('read_file', { path: 'EPUB/text/ch001.xhtml', startLine: 1 })
+    expect(roChunk.ok).toBe(true)
+    const roHint = (roChunk.data as { hint?: string }).hint ?? ''
+    expect(roHint).not.toContain('format_file')
+    expect(roHint).toContain('view: "text"')
+  })
+
+  it('supports search_book text mode (cross-tag), totalMatches/fileCounts, offset pagination, and spine reading order', () => {
+    const ws = openEmptyWorkspace()
+    expect(ws.executeTool('create_chapter', { filename: 'ch002.xhtml', title: '第二章' }).ok).toBe(true)
+    expect(
+      ws.executeTool('write_file', {
+        path: 'EPUB/text/ch001.xhtml',
+        content: [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>一</title></head><body>',
+          '<h1 class="heading">第一章</h1>',
+          '<p class="lead">关于<em>马克思</em>经济学的导论，以及<span>马克思</span>经济学的应用。</p>',
+          '</body></html>',
+        ].join('\n'),
+      }).ok,
+    ).toBe(true)
+    expect(
+      ws.executeTool('write_file', {
+        path: 'EPUB/text/ch002.xhtml',
+        content: [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>二</title></head><body>',
+          '<h1>第二章</h1>',
+          '<p>再次讨论<b>马克思经济学</b>的核心命题。</p>',
+          '</body></html>',
+        ].join('\n'),
+      }).ok,
+    ).toBe(true)
+
+    // Raw search misses cross-tag matches; text mode finds all 3 with accurate 1-based source line numbers
+    const rawCrossTag = ws.executeTool('search_book', { query: '马克思经济学', scope: 'spine' })
+    expect(rawCrossTag.ok).toBe(true)
+    expect((rawCrossTag.data as { totalMatches: number }).totalMatches).toBe(1)
+
+    const textCrossTag = ws.executeTool('search_book', {
+      query: '马克思经济学',
+      mode: 'text',
+      scope: 'spine',
+      maxResults: 2,
+    })
+    expect(textCrossTag.ok).toBe(true)
+    const page1 = textCrossTag.data as {
+      mode: string
+      count: number
+      totalMatches: number
+      matchedFiles: number
+      fileCounts: Array<{ path: string; count: number }>
+      truncated: boolean
+      nextOffset: number | null
+      matches: Array<{ path: string; line: number; preview: string }>
+    }
+    expect(page1.mode).toBe('text')
+    expect(page1.count).toBe(2)
+    expect(page1.totalMatches).toBe(3)
+    expect(page1.matchedFiles).toBe(2)
+    expect(page1.fileCounts).toEqual([
+      { path: 'EPUB/text/ch001.xhtml', count: 2 },
+      { path: 'EPUB/text/ch002.xhtml', count: 1 },
+    ])
+    expect(page1.truncated).toBe(true)
+    expect(page1.nextOffset).toBe(2)
+    expect(page1.matches[0]!.line).toBe(4)
+
+    // Offset pagination fetches the remaining match cleanly
+    const textPage2 = ws.executeTool('search_book', {
+      query: '马克思经济学',
+      mode: 'text',
+      scope: 'spine',
+      offset: page1.nextOffset!,
+      maxResults: 2,
+    })
+    expect(textPage2.ok).toBe(true)
+    const page2 = textPage2.data as {
+      count: number
+      totalMatches: number
+      truncated: boolean
+      nextOffset: number | null
+      matches: Array<{ path: string; line: number }>
+    }
+    expect(page2.count).toBe(1)
+    expect(page2.totalMatches).toBe(3)
+    expect(page2.truncated).toBe(false)
+    expect(page2.nextOffset).toBeNull()
+    expect(page2.matches[0]).toMatchObject({ path: 'EPUB/text/ch002.xhtml', line: 4 })
+
+    // Text mode avoids HTML tag/attribute noise (e.g. searching "class")
+    expect((ws.executeTool('search_book', { query: 'class', scope: 'spine', mode: 'raw' }).data as { totalMatches: number }).totalMatches).toBeGreaterThan(0)
+    expect((ws.executeTool('search_book', { query: 'class', scope: 'spine', mode: 'text' }).data as { totalMatches: number }).totalMatches).toBe(0)
+
+    // Reordering spine changes search_book(scope: 'spine') result ordering to match reading order
+    expect(
+      ws.executeTool('reorder_spine', { orderedPaths: ['EPUB/text/ch002.xhtml', 'EPUB/text/ch001.xhtml'] }).ok,
+    ).toBe(true)
+    const reorderedSearch = ws.executeTool('search_book', { query: '马克思经济学', mode: 'text', scope: 'spine' })
+    const reorderedData = reorderedSearch.data as { fileCounts: Array<{ path: string; count: number }> }
+    expect(reorderedData.fileCounts.map((f) => f.path)).toEqual([
+      'EPUB/text/ch002.xhtml',
+      'EPUB/text/ch001.xhtml',
+    ])
+  })
+
+  it('supports list_files filters & chapter title previews, and scan_headings path filtering & pagination', () => {
+    const { archive } = openEpub(createEmptyEpub({ title: '大书索引测试' }), codec.parse)
+    const encoder = new TextEncoder()
+    archive.entries.set('EPUB/images/cover.png', makeSamplePng(100, 100))
+    archive.order.push('EPUB/images/cover.png')
+    const opf = new TextDecoder().decode(archive.entries.get('EPUB/content.opf')!)
+    archive.entries.set(
+      'EPUB/content.opf',
+      encoder.encode(opf.replace('</manifest>', '  <item id="img1" href="images/cover.png" media-type="image/png"/>\n</manifest>')),
+    )
+
+    const ws = AgentWorkspace.fromArchive(archive, { codec, checkXml: strictCheckXml, now: FIXED_NOW })
+    expect(ws.executeTool('create_chapter', { filename: 'sec02.xhtml', title: '第二节 价值形式' }).ok).toBe(true)
+    expect(
+      ws.executeTool('edit_file', {
+        path: 'EPUB/text/sec02.xhtml',
+        oldText: '<p></p>',
+        newText: '<h2>2.1 简单形式</h2><h2>2.2 扩大形式</h2><h3>2.2.1 补充</h3>',
+      }).ok,
+    ).toBe(true)
+
+    const spineList = ws.executeTool('list_files', { filter: 'spine' }).data as {
+      filter: string
+      totalFileCount: number
+      files: Array<{ path: string; title?: string; inSpine: boolean }>
+    }
+    expect(spineList.filter).toBe('spine')
+    expect(spineList.totalFileCount).toBeGreaterThan(spineList.files.length)
+    expect(spineList.files.every((f) => f.inSpine)).toBe(true)
+    expect(spineList.files.find((f) => f.path === 'EPUB/text/sec02.xhtml')?.title).toBe('第二节 价值形式')
+
+    const imgList = ws.executeTool('list_files', { filter: 'images' }).data as { files: Array<{ path: string }> }
+    expect(imgList.files.map((f) => f.path)).toEqual(['EPUB/images/cover.png'])
+
+    const styleList = ws.executeTool('list_files', { filter: 'styles' }).data as { files: Array<{ path: string }> }
+    expect(styleList.files.map((f) => f.path)).toEqual(['EPUB/styles/stylesheet1.css'])
+
+    // scan_headings with single path + offset/limit pagination
+    const singleChapterPage1 = ws.executeTool('scan_headings', {
+      path: 'EPUB/text/sec02.xhtml',
+      offset: 0,
+      limit: 2,
+    })
+    expect(singleChapterPage1.ok).toBe(true)
+    const sh1 = singleChapterPage1.data as {
+      count: number
+      returnedCount: number
+      truncated: boolean
+      nextOffset: number | null
+      headings: Array<{ path: string; label: string }>
+    }
+    expect(sh1.count).toBe(4)
+    expect(sh1.returnedCount).toBe(2)
+    expect(sh1.truncated).toBe(true)
+    expect(sh1.nextOffset).toBe(2)
+    expect(sh1.headings.every((h) => h.path === 'EPUB/text/sec02.xhtml')).toBe(true)
+
+    const singleChapterPage2 = ws.executeTool('scan_headings', {
+      path: 'EPUB/text/sec02.xhtml',
+      offset: sh1.nextOffset!,
+      limit: 2,
+    })
+    expect(singleChapterPage2.ok).toBe(true)
+    const sh2 = singleChapterPage2.data as {
+      returnedCount: number
+      truncated: boolean
+      nextOffset: number | null
+      headings: Array<{ label: string }>
+    }
+    expect(sh2.returnedCount).toBe(2)
+    expect(sh2.truncated).toBe(false)
+    expect(sh2.nextOffset).toBeNull()
+    expect(sh2.headings.map((h) => h.label)).toEqual(['2.2 扩大形式', '2.2.1 补充'])
+
+    // Invalid path returns explicit error
+    expect(ws.executeTool('scan_headings', { path: 'EPUB/text/missing.xhtml' }).ok).toBe(false)
   })
 })

@@ -4,7 +4,14 @@ import { createEmptyEpub, openEpub, zipArchive } from '@booksmith/core'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { nodeXmlCodec } from '../src/agent/nodeXmlCodec'
 import { fetchProviderModels, testProfileConnection, validateBaseUrl } from '../src/agent/providers'
-import { normalizeMaxToolSteps, runAgentTurn, trimHistory, type AgentStreamEvent } from '../src/agent/runner'
+import {
+  capToolResultForStorage,
+  normalizeMaxToolSteps,
+  pruneInTurnStepMessages,
+  runAgentTurn,
+  trimHistory,
+  type AgentStreamEvent,
+} from '../src/agent/runner'
 import { buildSystemPrompt, formatUserMessageWithContext } from '../src/agent/systemPrompt'
 import { ingestEpub, nodeXmlParser } from '../src/epub/ingest'
 
@@ -1512,5 +1519,164 @@ describe('agent providers & runner with local mock LLM servers', () => {
     expect(anthSerialized).toContain('"type":"image"')
     expect(anthSerialized).toContain(expectedBase64)
     expect(JSON.stringify(anthRes.steps)).not.toContain(expectedBase64)
+  })
+
+  it('preserves argsSummary/summary in pruneInTurnStepMessages and preserves structured metadata in capToolResultForStorage', () => {
+    const bigText = '长章节校对内容。'.repeat(600)
+    const stepMeta = new Map<string, { argsSummary: string; summary: string }>([
+      ['call_1', { argsSummary: 'EPUB/text/ch001.xhtml:1-200（纯文本）', summary: '纯文本 L1–200（第 1–30 / 80 段）' }],
+    ])
+
+    const messages = [
+      { role: 'user' as const, content: '请通读前三章' },
+      {
+        role: 'assistant' as const,
+        content: [
+          {
+            type: 'tool-call' as const,
+            toolCallId: 'call_1',
+            toolName: 'read_file',
+            input: { path: 'EPUB/text/ch001.xhtml', view: 'text', startLine: 1, endLine: 200 },
+          },
+        ],
+      },
+      {
+        role: 'tool' as const,
+        content: [
+          {
+            type: 'tool-result' as const,
+            toolCallId: 'call_1',
+            toolName: 'read_file',
+            output: { type: 'json' as const, value: { ok: true, data: { content: bigText } } },
+          },
+        ],
+      },
+      {
+        role: 'assistant' as const,
+        content: [
+          {
+            type: 'tool-call' as const,
+            toolCallId: 'call_2',
+            toolName: 'search_book',
+            input: { query: '术语', mode: 'text' },
+          },
+        ],
+      },
+      {
+        role: 'tool' as const,
+        content: [
+          {
+            type: 'tool-result' as const,
+            toolCallId: 'call_2',
+            toolName: 'search_book',
+            output: { type: 'json' as const, value: { ok: true, data: { content: bigText } } },
+          },
+        ],
+      },
+      {
+        role: 'assistant' as const,
+        content: [
+          {
+            type: 'tool-call' as const,
+            toolCallId: 'call_3',
+            toolName: 'read_file',
+            input: { path: 'EPUB/text/ch002.xhtml', view: 'text' },
+          },
+        ],
+      },
+      {
+        role: 'tool' as const,
+        content: [
+          {
+            type: 'tool-result' as const,
+            toolCallId: 'call_3',
+            toolName: 'read_file',
+            output: { type: 'json' as const, value: { ok: true, data: { content: bigText } } },
+          },
+        ],
+      },
+      {
+        role: 'assistant' as const,
+        content: [
+          {
+            type: 'tool-call' as const,
+            toolCallId: 'call_4',
+            toolName: 'read_file',
+            input: { path: 'EPUB/text/ch003.xhtml', view: 'text' },
+          },
+        ],
+      },
+      {
+        role: 'tool' as const,
+        content: [
+          {
+            type: 'tool-result' as const,
+            toolCallId: 'call_4',
+            toolName: 'read_file',
+            output: { type: 'json' as const, value: { ok: true, data: { content: bigText } } },
+          },
+        ],
+      },
+    ]
+
+    // Use a tight contextWindow so pruning triggers; oldest 2 tool messages fold while newest 2 stay full.
+    const pruned = pruneInTurnStepMessages(messages, 6_000, 'system prompt', stepMeta)
+    expect(pruned).not.toBe(messages)
+
+    const tool1Part = (pruned[2]!.content as Array<{ output: { value: Record<string, unknown> } }>)[0]!
+    expect(tool1Part.output.value).toMatchObject({
+      compacted: true,
+      tool: 'read_file',
+      argsSummary: 'EPUB/text/ch001.xhtml:1-200（纯文本）',
+      summary: '纯文本 L1–200（第 1–30 / 80 段）',
+    })
+
+    // Second tool had no entry in stepMeta; falls back to summarizing args from the paired tool-call
+    const tool2Part = (pruned[4]!.content as Array<{ output: { value: Record<string, unknown> } }>)[0]!
+    expect(tool2Part.output.value).toMatchObject({
+      compacted: true,
+      tool: 'search_book',
+      argsSummary: '「术语」（纯文本）',
+    })
+
+    // Newest 2 tool messages remain untouched
+    const tool3Part = (pruned[6]!.content as Array<{ output: { value: { data?: { content?: string } } } }>)[0]!
+    expect(tool3Part.output.value.data?.content).toBe(bigText)
+
+    // capToolResultForStorage trims quote-heavy 24KB read_file cleanly without degrading to raw 2000-char preview
+    const escapedHeavy = '<p class="a" data-x="1">"引号"</p>\n'.repeat(1_000)
+    const cappedRead = capToolResultForStorage({
+      ok: true,
+      data: { path: 'EPUB/text/ch001.xhtml', startLine: 1, endLine: 200, content: escapedHeavy },
+    })
+    expect(JSON.stringify(cappedRead).length).toBeLessThanOrEqual(32_000)
+    expect((cappedRead.data as { path?: string; truncated?: boolean; content?: string }).path).toBe('EPUB/text/ch001.xhtml')
+    expect((cappedRead.data as { truncated?: boolean }).truncated).toBe(true)
+    expect((cappedRead.data as { content?: string }).content).toContain('已截断以控制历史体积')
+
+    // capToolResultForStorage trims large list_files array while keeping top-level metadata and valid items
+    const manyFiles = Array.from({ length: 400 }, (_, i) => ({
+      path: `EPUB/images/figure_${String(i).padStart(4, '0')}.png`,
+      mediaType: 'image/png',
+      inSpine: false,
+      isText: false,
+      byteSize: 12_345,
+    }))
+    const cappedList = capToolResultForStorage({
+      ok: true,
+      data: { title: '大书', totalFileCount: 400, files: manyFiles },
+    })
+    expect(JSON.stringify(cappedList).length).toBeLessThanOrEqual(32_000)
+    const cappedListData = cappedList.data as {
+      title?: string
+      totalFileCount?: number
+      truncatedForStorage?: boolean
+      files?: Array<{ path: string }>
+    }
+    expect(cappedListData.title).toBe('大书')
+    expect(cappedListData.totalFileCount).toBe(400)
+    expect(cappedListData.truncatedForStorage).toBe(true)
+    expect(cappedListData.files!.length).toBeGreaterThan(50)
+    expect(cappedListData.files!.length).toBeLessThan(400)
   })
 })

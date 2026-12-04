@@ -31,6 +31,8 @@ export interface ScanHeadingsOptions {
   levels?: number[]
   /** When true, spine documents without matched headings produce a level-0 fallback candidate. */
   includeUntitledSpine?: boolean
+  /** Optional explicit archive paths to scan instead of all spine chapters. */
+  paths?: string[]
 }
 
 export interface GeneratedTocCandidate extends ScannedHeading {
@@ -251,8 +253,10 @@ export function scanBookHeadings(
   )
   const includeUntitled = options?.includeUntitledSpine === true
   const results: ScannedHeading[] = []
+  const targetPaths =
+    options?.paths && options.paths.length > 0 ? Array.from(new Set(options.paths)) : spineChapterPaths(pkg)
 
-  for (const path of spineChapterPaths(pkg)) {
+  for (const path of targetPaths) {
     const xhtml = texts.get(path)
     if (!xhtml) continue
     let doc: Document
