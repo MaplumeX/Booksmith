@@ -25,20 +25,20 @@ Status: implemented
 - **`reorder_spine`**：封装 `reorderSpine` 并校验所有传入路径确实存在于当前 `<spine>`，同步 `dcterms:modified`。
 - **`format_file`**：封装 `formatXhtml` / `formatCss`（支持单文件 `path` 与批量 `paths`），原样保留 `<math>`/`<svg>`/`<pre>`/`<style>`/`<script>` 与行内空白，解决单行压缩 XHTML 难以精准编辑的问题。
 - **`list_anchors` 与 `find_references`**：分别封装 `listDocumentAnchors`（补充 1-based 源码行号）与 `collectReferences`（支持 `targetPath` 反查与 `fromPath` 出链查询）。
-- **`list_files` 信息增强**：顶层附带全书 `stylesheets`，每个 XHTML 文件附带已关联 `stylesheets` 与去除标签后的可见 `charCount`。
+- **`list_files` 信息增强**：顶层附带全书 `stylesheets` 与 `totalFileCount`，支持按 `filter`（`all`/`spine`/`images`/`styles`/`other`）与 `pathFilter` 过滤，每个 XHTML 文件附带章节首标题预览 `title`、已关联 `stylesheets` 与去除标签后的可见 `charCount`。
 
 ### 3. 工具细节打磨与缺陷修复
 
 - **`entrySizes` 全链路透传**：`AgentWorkspaceOptions` 与 `RunAgentTurnOptions` 新增 `entrySizes?: ReadonlyMap<string, number>`；`apps/server/src/routes/agent.ts` 将 `listWorkspaceEntries` 查得的真实 `byteSize` 传入，并在 `AgentWorkspace` 内随写入/改名/删除同步维护，彻底修复 `list_files` 与 `cleanup_unused_resources` 二进制资源体积显示为 `0` 的问题。
 - **`get_toc` 节点路径标注与 `edit_toc` 批量执行**：`get_toc` 递归为每项附带显式 `path: number[]`；`edit_toc` 新增 `actions` 批量原子执行（最多 50 步），且当总目录项 `<= 150` 时直接内联返回更新后的带 `path` 目录树。
-- **`scan_headings` 源行号**：`ScannedHeading` 新增可选 `line` 字段，跳过注释与 CDATA 扫描 `<h1..h6` 开始标签并与 DOM 顺序 1:1 对齐。
-- **`search_book` 精准报错与过滤**：非法正则返回 `{ ok: false, error }` 而非静默 0 命中；新增 `scope`（`all`/`spine`/`styles`/`metadata`）与 `contextChars`（10–200）。
+- **`scan_headings` 源行号与过滤分页**：`ScannedHeading` 新增可选 `line` 字段，跳过注释与 CDATA 扫描 `<h1..h6` 开始标签并与 DOM 顺序 1:1 对齐；支持按 `path`/`paths` 过滤及 `offset`/`limit` 翻页。
+- **`search_book` 精准报错、纯文本检索与分页统计**：非法正则返回 `{ ok: false, error }` 而非静默 0 命中；新增 `mode`（`raw`/`text`，`text` 支持跨行内标签正文检索并保留源行号）、`scope`（`all`/`spine`/`styles`/`metadata`，正文章节按 `spine` 阅读顺序优先）、`offset` 翻页、`contextChars`（10–200），并返回 `totalMatches`、`matchedFiles` 与 `fileCounts`。
 - **`read_file` 单行超长保护**：当单行超过 `maxChars`（上限 24KB）时安全截断并返回 `lineTruncated`、`nextCharOffset` 与指向 `charOffset` / `format_file` 的提示。
 - **`create_chapter` 行为对齐**：`insertAfter` 未命中 spine 时直接报错；`addToToc: true` 且指定 `insertAfter` 时将目录项紧插至对应章后；未传自定义 `content` 时默认继承相邻或首章样式表（亦支持显式 `stylesheets`）。
 
 ### 4. 纯文本校对视角与多模态读图
 
-- **`read_file(..., view: "text")`**：按块提取正文纯文本并保留每块精确的 1-based 源行号（`L42|...`），用 `[h1]`–`[h6]`、`[公式]`、`[SVG图像]` 与 `[图片: alt]` 替代冗余标签，兼顾长章低 token 通读与回跳源码精确编辑。
+- **`read_file(..., view: "text")`**：按块提取正文纯文本并保留每块精确的 1-based 源行号（`L42|...`），不传 `endLine` 时按 24KB 自动尽可能多读，并支持 `blockOffset` / `nextBlockOffset` 翻页以适配单行压缩或同行多段章节；用 `[h1]`–`[h6]`、`[公式: TeX/短公式]`（超长回退 `[公式]`）、`[SVG图像]` 与 `[图片: 解析后路径 | alt="..."]` 兼顾低 token 通读与回跳源码/读图。
 - **`inspect_image` 懒加载多模态读图**：
   - `@booksmith/core` 零依赖实现 `probeImageDimensions`（解析 PNG/JPEG/GIF/WebP 头部像素尺寸），并汇总全书引用位置与所在 `<img alt>`；SVG 直接返回源码文本（上限 24KB）。
   - 服务端 `routes/agent.ts` 通过 `loadBinary` 回调按需调用 `fileStore.getEntry` 懒加载单张光栅图，保持常规回合零 Postgres bytea detoast 优势；单图内联上限 4MB。

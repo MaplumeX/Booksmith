@@ -19,7 +19,7 @@ import {
 } from './opfWrite'
 import { dirname, relativePath, resolvePath, splitFragment } from './path'
 import { collectReferences, rewriteReferences } from './references'
-import { buildSearchPattern, searchBook, type SearchFile } from './search'
+import { buildSearchPattern } from './search'
 import {
   createBlankStylesheet,
   deleteUnusedResourcesInBook,
@@ -159,6 +159,8 @@ export interface AgentWorkspaceOptions {
    * reporting accurate resource sizes.
    */
   entrySizes?: ReadonlyMap<string, number>
+  /** When true (e.g. `ask` approval mode), read-only hints avoid suggesting unavailable write tools such as `format_file`. */
+  readOnly?: boolean
 }
 
 export interface AgentProposalFile {
@@ -206,6 +208,8 @@ const MAX_READ_LINES = 400
 const MAX_READ_CHARS = 24_000
 const DEFAULT_SEARCH_RESULTS = 40
 const MAX_SEARCH_RESULTS = 100
+const MAX_SEARCH_COUNT_CAP = 10_000
+const MAX_SEARCH_FILE_COUNTS = 80
 const DEFAULT_REPLACE_MAX_FILES = 200
 const MAX_REPLACE_MAX_FILES = 500
 const MAX_EDIT_TOC_INLINE_ENTRIES = 150
@@ -352,6 +356,9 @@ function decodeXmlEntities(text: string): string {
       case 'apos':
         return "'"
       case 'nbsp':
+      case 'ensp':
+      case 'emsp':
+      case 'thinsp':
         return ' '
       case 'mdash':
         return '—'
@@ -367,10 +374,102 @@ function decodeXmlEntities(text: string): string {
         return '‘'
       case 'rsquo':
         return '’'
+      case 'times':
+        return '×'
+      case 'divide':
+        return '÷'
+      case 'minus':
+        return '−'
+      case 'plusmn':
+        return '±'
+      case 'le':
+        return '≤'
+      case 'ge':
+        return '≥'
+      case 'ne':
+        return '≠'
+      case 'approx':
+        return '≈'
+      case 'infin':
+        return '∞'
+      case 'copy':
+        return '©'
+      case 'reg':
+        return '®'
+      case 'deg':
+        return '°'
+      case 'middot':
+        return '·'
+      case 'bull':
+        return '•'
       default:
         return full
     }
   })
+}
+
+const MAX_INLINE_TEX_CHARS = 80
+const MAX_INLINE_MATH_TEXT_CHARS = 40
+
+/**
+ * Summarizes an inline `<math>...</math>` inner fragment for readable text mode.
+ * Prefers `<annotation encoding="*tex*">` (up to 80 chars), then short stripped MathML text
+ * (up to 40 chars), falling back to `[公式]` for long/complex formulas.
+ */
+function summarizeMathBlock(innerXml: string): string {
+  const annotationPattern = /<(?:[A-Za-z_][\w.-]*:)?annotation\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?annotation\s*>/gi
+  let match: RegExpExecArray | null
+  while ((match = annotationPattern.exec(innerXml)) !== null) {
+    const attrs = match[1] ?? ''
+    const encMatch = /\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
+    const encoding = (encMatch?.[1] ?? encMatch?.[2] ?? '').toLowerCase()
+    if (encoding.includes('tex')) {
+      const tex = decodeXmlEntities(match[2] ?? '').replace(/\s+/g, ' ').trim()
+      if (tex) {
+        return tex.length <= MAX_INLINE_TEX_CHARS
+          ? `[公式: ${tex}]`
+          : `[公式: ${tex.slice(0, MAX_INLINE_TEX_CHARS - 1)}…]`
+      }
+    }
+  }
+
+  const withoutAnnotations = innerXml
+    .replace(/<(?:[A-Za-z_][\w.-]*:)?annotation(?:-xml)?\b[^>]*>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?annotation(?:-xml)?\s*>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<[^>]+>/g, ' ')
+  const compact = decodeXmlEntities(withoutAnnotations).replace(/\s+/g, ' ').trim()
+  if (compact && compact.length <= MAX_INLINE_MATH_TEXT_CHARS) {
+    return `[公式: ${compact}]`
+  }
+  return '[公式]'
+}
+
+function formatImagePlaceholder(rawTag: string, filePath?: string): string {
+  const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(rawTag)
+  const alt = decodeXmlEntities((altMatch?.[1] ?? altMatch?.[2] ?? '').trim())
+  const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(rawTag)
+  const rawSrc = decodeXmlEntities((srcMatch?.[1] ?? srcMatch?.[2] ?? '').trim())
+
+  let resolvedSrc = ''
+  if (rawSrc) {
+    const { path: srcPath } = splitFragment(rawSrc)
+    if (!srcPath || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(srcPath) || srcPath.startsWith('//')) {
+      resolvedSrc = rawSrc
+    } else if (filePath) {
+      try {
+        resolvedSrc = resolvePath(dirname(filePath), srcPath)
+      } catch {
+        resolvedSrc = rawSrc
+      }
+    } else {
+      resolvedSrc = srcPath
+    }
+  }
+
+  if (resolvedSrc && alt) return `[图片: ${resolvedSrc} | alt="${alt}"]`
+  if (resolvedSrc) return `[图片: ${resolvedSrc}]`
+  if (alt) return `[图片: ${alt}]`
+  return '[图片]'
 }
 
 const READABLE_BLOCK_TAGS = new Set([
@@ -408,9 +507,10 @@ interface ReadableBlock {
 
 /**
  * Extracts readable plain-text blocks from XHTML while preserving each block's 1-based source
- * line number, heading level tags, and inline math/image markers for low-token proofreading.
+ * line number, heading level tags, compact math summaries, and resolved image paths for low-token
+ * proofreading and cross-tag text search.
  */
-function extractReadableBlocks(xhtml: string): ReadableBlock[] {
+function extractReadableBlocks(xhtml: string, filePath?: string): ReadableBlock[] {
   const blocks: ReadableBlock[] = []
   let line = 1
   let i = 0
@@ -516,12 +616,15 @@ function extractReadableBlocks(xhtml: string): ReadableBlock[] {
       }
 
       if (!isClosing && tagLower === 'math') {
+        let mathToken = '[公式]'
         if (!isSelfClosing) {
           const closedEnd = skipUntilClosingTag('math', i)
+          const mathInner = xhtml.slice(i, closedEnd).replace(/<\/(?:[A-Za-z_][\w.-]*:)?math\s*>$/i, '')
+          mathToken = summarizeMathBlock(mathInner)
           countNewlines(i, closedEnd)
           i = closedEnd
         }
-        appendToken('[公式]', tagStartLine)
+        appendToken(mathToken, tagStartLine)
         continue
       }
 
@@ -536,9 +639,7 @@ function extractReadableBlocks(xhtml: string): ReadableBlock[] {
       }
 
       if (!isClosing && tagLower === 'img') {
-        const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(rawTag)
-        const alt = decodeXmlEntities((altMatch?.[1] ?? altMatch?.[2] ?? '').trim())
-        appendToken(alt ? `[图片: ${alt}]` : '[图片]', tagStartLine)
+        appendToken(formatImagePlaceholder(rawTag, filePath), tagStartLine)
         continue
       }
 
@@ -577,6 +678,38 @@ function extractReadableBlocks(xhtml: string): ReadableBlock[] {
 
   flush()
   return blocks
+}
+
+const MAX_LIST_FILE_TITLE_CHARS = 80
+
+/** Extracts a concise chapter title preview (first non-empty h1–h6, falling back to `<title>`). */
+function extractDocumentTitle(xhtml: string): string | undefined {
+  const cleanText = (raw: string): string => {
+    const stripped = raw
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<[^>]+>/g, ' ')
+    const normalized = decodeXmlEntities(stripped).replace(/\s+/g, ' ').trim()
+    if (!normalized) return ''
+    return normalized.length <= MAX_LIST_FILE_TITLE_CHARS
+      ? normalized
+      : `${normalized.slice(0, MAX_LIST_FILE_TITLE_CHARS - 1)}…`
+  }
+
+  const bodyOnly = xhtml.replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '').replace(/<!--[\s\S]*?-->/g, '')
+  const headingMatch = /<(?:[A-Za-z_][\w.-]*:)?h([1-6])(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?h\1\s*>/i.exec(
+    bodyOnly,
+  )
+  if (headingMatch?.[2]) {
+    const label = cleanText(headingMatch[2])
+    if (label) return label
+  }
+
+  const titleMatch = /<(?:[A-Za-z_][\w.-]*:)?title(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?title\s*>/i.exec(xhtml)
+  if (titleMatch?.[1]) {
+    const label = cleanText(titleMatch[1])
+    if (label) return label
+  }
+  return undefined
 }
 
 function countVisibleChars(xhtml: string): number {
@@ -860,6 +993,7 @@ export class AgentWorkspace {
   private readonly codec: XmlCodec
   private readonly checkXmlFn: (xml: string) => string | null
   private readonly nowFn: () => Date
+  private readonly readOnlyMode: boolean
 
   private archive: EpubArchive
   private pkg: EpubPackage
@@ -887,6 +1021,7 @@ export class AgentWorkspace {
     this.codec = options.codec
     this.checkXmlFn = options.checkXml ?? ((xml) => defaultCheckXml(xml, options.codec))
     this.nowFn = options.now ?? (() => new Date())
+    this.readOnlyMode = options.readOnly === true
     this.archive = archive
     this.pkg = pkg
     this.texts = texts
@@ -1150,7 +1285,7 @@ export class AgentWorkspace {
   private dispatchTool(name: AgentToolName, args: Record<string, unknown>): AgentToolResult {
     switch (name) {
       case 'list_files':
-        return this.toolListFiles()
+        return this.toolListFiles(args)
       case 'read_file':
         return this.toolReadFile(args)
       case 'search_book':
@@ -1206,15 +1341,46 @@ export class AgentWorkspace {
     }
   }
 
-  private toolListFiles(): AgentToolResult {
+  private toolListFiles(args: Record<string, unknown> = {}): AgentToolResult {
+    const rawFilter = typeof args.filter === 'string' ? args.filter.trim() : 'all'
+    const filter: 'all' | 'spine' | 'images' | 'styles' | 'other' =
+      rawFilter === 'spine' || rawFilter === 'images' || rawFilter === 'styles' || rawFilter === 'other'
+        ? rawFilter
+        : 'all'
+    const pathFilter = typeof args.pathFilter === 'string' ? args.pathFilter.trim() : ''
+
     const mediaByPath = new Map(this.pkg.manifest.map((item) => [item.path, item.mediaType]))
-    const spineSet = new Set(this.spinePaths())
-    const files = this.archive.order
-      .filter((path) => path !== 'mimetype' && !path.endsWith('/'))
+    const spineOrder = this.spinePaths()
+    const spineSet = new Set(spineOrder)
+
+    const allPaths = this.archive.order.filter((path) => path !== 'mimetype' && !path.endsWith('/'))
+    const isImageFile = (path: string, mediaType: string) =>
+      mediaType.toLowerCase().startsWith('image/') || Boolean(IMAGE_EXT_TO_MIME[extensionOf(path)])
+    const isStyleFile = (path: string, mediaType: string) =>
+      mediaType.toLowerCase() === 'text/css' || extensionOf(path) === 'css'
+
+    const orderedCandidates =
+      filter === 'spine'
+        ? spineOrder.filter((path) => this.archive.entries.has(path))
+        : allPaths
+
+    const files = orderedCandidates
+      .filter((path) => {
+        if (pathFilter && !path.includes(pathFilter)) return false
+        const mediaType = mediaByPath.get(path) ?? ''
+        if (filter === 'spine') return spineSet.has(path)
+        if (filter === 'images') return isImageFile(path, mediaType)
+        if (filter === 'styles') return isStyleFile(path, mediaType)
+        if (filter === 'other') {
+          return !spineSet.has(path) && !isImageFile(path, mediaType) && !isStyleFile(path, mediaType)
+        }
+        return true
+      })
       .map((path) => {
         const bytes = this.archive.entries.get(path)
         const text = this.texts.get(path)
         const isHtml = text !== undefined && HTML_EXTENSIONS.has(extensionOf(path))
+        const docTitle = isHtml ? extractDocumentTitle(text) : undefined
         return {
           path,
           mediaType: mediaByPath.get(path) ?? '',
@@ -1223,6 +1389,7 @@ export class AgentWorkspace {
           lineCount: text !== undefined ? text.split('\n').length : undefined,
           ...(isHtml
             ? {
+                ...(docTitle ? { title: docTitle } : {}),
                 charCount: countVisibleChars(text),
                 stylesheets: getLinkedStylesheets(text, path),
               }
@@ -1241,7 +1408,9 @@ export class AgentWorkspace {
         navPath: this.pkg.navPath ?? null,
         ncxPath: this.pkg.ncxPath ?? null,
         stylesheets: listBookStylesheets(this.pkg, this.archive),
-        spine: this.spinePaths(),
+        spine: spineOrder,
+        filter,
+        totalFileCount: allPaths.length,
         files,
       },
     }
@@ -1272,38 +1441,74 @@ export class AgentWorkspace {
     )
 
     if (view === 'text') {
-      const requestedEnd =
-        args.endLine !== undefined
-          ? Math.min(totalLines, Math.max(startLine, Math.floor(Number(args.endLine)) || totalLines))
-          : totalLines
+      const hasExplicitEndLine = args.endLine !== undefined
+      const requestedEnd = hasExplicitEndLine
+        ? Math.min(totalLines, Math.max(startLine, Math.floor(Number(args.endLine)) || totalLines))
+        : totalLines
       const blocks = HTML_EXTENSIONS.has(extensionOf(path))
-        ? extractReadableBlocks(text)
+        ? extractReadableBlocks(text, path)
         : lines.map((lineText, idx) => ({ line: idx + 1, text: lineText.trim() })).filter((b) => b.text.length > 0)
-      const inRange = blocks.filter((b) => b.line >= startLine && b.line <= requestedEnd)
+
+      const hasExplicitBlockOffset = args.blockOffset !== undefined
+      let startBlockIdx = 0
+      if (hasExplicitBlockOffset) {
+        startBlockIdx = Math.max(0, Math.floor(Number(args.blockOffset)) || 0)
+      } else {
+        startBlockIdx = blocks.findIndex((b) => b.line >= startLine)
+        if (startBlockIdx < 0) startBlockIdx = blocks.length
+      }
 
       const outBlocks: string[] = []
       let chars = 0
+      let firstBlockLine: number | null = null
       let lastBlockLine = startLine
+      let lastBlockIdx = startBlockIdx
+      let nextIdx = startBlockIdx
       let truncatedByChars = false
+      let singleBlockTruncated = false
 
-      for (const block of inRange) {
+      for (let idx = startBlockIdx; idx < blocks.length; idx += 1) {
+        const block = blocks[idx]!
+        if (hasExplicitEndLine && block.line > requestedEnd) break
         const formatted = `L${block.line}|${block.text}`
         if (outBlocks.length > 0 && chars + formatted.length + 1 > charBudget) {
           truncatedByChars = true
+          nextIdx = idx
           break
         }
         if (outBlocks.length === 0 && formatted.length > charBudget) {
           outBlocks.push(`${formatted.slice(0, charBudget)}…`)
+          firstBlockLine = block.line
           lastBlockLine = block.line
+          lastBlockIdx = idx
+          nextIdx = idx + 1
           truncatedByChars = true
+          singleBlockTruncated = true
           break
         }
         outBlocks.push(formatted)
+        if (firstBlockLine === null) firstBlockLine = block.line
         chars += formatted.length + 1
         lastBlockLine = block.line
+        lastBlockIdx = idx
+        nextIdx = idx + 1
       }
 
-      const lastSourceLineInBook = blocks.length > 0 ? blocks[blocks.length - 1]!.line : totalLines
+      const hasMoreBlocks = nextIdx < blocks.length
+      const nextBlockLine = hasMoreBlocks ? blocks[nextIdx]!.line : null
+      const sameLineContinuation =
+        truncatedByChars && hasMoreBlocks && outBlocks.length > 0 && nextBlockLine === lastBlockLine
+
+      let textHint: string | undefined
+      if (singleBlockTruncated) {
+        textHint =
+          hasMoreBlocks
+            ? `单段文本超过 ${charBudget} 字符上限已截断；可传 blockOffset=${nextIdx} 继续读后续段落，或切 raw 模式用 charOffset 读取该行完整源码。`
+            : `单段文本超过 ${charBudget} 字符上限已截断；如需查看完整内容，可切 raw 模式传 startLine=${lastBlockLine} 与 charOffset 分片读取。`
+      } else if (sameLineContinuation) {
+        textHint = `第 ${lastBlockLine} 行还有更多段落未显示，请传入 blockOffset=${nextIdx} 继续翻页（避免用 startLine 跳过同行剩余内容）。`
+      }
+
       return {
         ok: true,
         data: {
@@ -1311,13 +1516,21 @@ export class AgentWorkspace {
           view: 'text',
           totalLines,
           totalBlocks: blocks.length,
-          startLine,
+          startLine: firstBlockLine ?? startLine,
           endLine: outBlocks.length > 0 ? lastBlockLine : startLine,
-          truncated: truncatedByChars || requestedEnd < lastSourceLineInBook,
+          startBlock: startBlockIdx,
+          endBlock: outBlocks.length > 0 ? lastBlockIdx : startBlockIdx,
+          nextBlockOffset: hasMoreBlocks ? nextIdx : null,
+          truncated: truncatedByChars || hasMoreBlocks,
+          ...(textHint ? { hint: textHint } : {}),
           content: outBlocks.join('\n'),
         },
       }
     }
+
+    const oversizedLineHint = this.readOnlyMode
+      ? '该行超长（疑似单行压缩文件），可继续传入 nextCharOffset 分片读取，或改用 view: "text" 按段落通读。'
+      : '该行超长（疑似单行压缩文件），可传入 charOffset 分片读取，或先调用 format_file 格式化后再编辑。'
 
     const charOffset = Math.max(0, Math.floor(Number(args.charOffset ?? 0)) || 0)
     if (charOffset > 0) {
@@ -1358,7 +1571,11 @@ export class AgentWorkspace {
           lineTruncated,
           truncated: lineTruncated || startLine < totalLines,
           ...(lineTruncated
-            ? { hint: '该行超长，可继续传入 nextCharOffset 分片读取，或先调用 format_file 格式化后再编辑。' }
+            ? {
+                hint: this.readOnlyMode
+                  ? '该行超长，可继续传入 nextCharOffset 分片读取，或改用 view: "text" 按段落通读。'
+                  : '该行超长，可继续传入 nextCharOffset 分片读取，或先调用 format_file 格式化后再编辑。',
+              }
             : {}),
           content: `${prefix}${slice}`,
         },
@@ -1417,16 +1634,46 @@ export class AgentWorkspace {
               lineTruncated: true,
               nextCharOffset,
               lineLength: oversizedLineLength,
-              hint: '该行超长（疑似单行压缩文件），可传入 charOffset 分片读取，或先调用 format_file 格式化后再编辑。',
+              hint: oversizedLineHint,
             }
           : nextLineOversized
             ? {
-                hint: `第 ${actualEnd + 1} 行超过单次读取上限（疑似单行压缩文件），建议先调用 format_file 格式化后再读取编辑，或传 startLine=${actualEnd + 1} 与 charOffset 分片读取。`,
+                hint: this.readOnlyMode
+                  ? `第 ${actualEnd + 1} 行超过单次读取上限（疑似单行压缩文件），可传 startLine=${actualEnd + 1} 与 charOffset 分片读取，或改用 view: "text" 按段落通读。`
+                  : `第 ${actualEnd + 1} 行超过单次读取上限（疑似单行压缩文件），建议先调用 format_file 格式化后再读取编辑，或传 startLine=${actualEnd + 1} 与 charOffset 分片读取。`,
               }
             : {}),
         content: outLines.join('\n'),
       },
     }
+  }
+
+  private orderedSearchPaths(scope: 'all' | 'spine' | 'styles' | 'metadata', pathFilter: string): string[] {
+    const spineOrder = this.spinePaths()
+    const ordered: string[] = []
+    const seen = new Set<string>()
+
+    const pushIfEligible = (path: string) => {
+      if (seen.has(path) || isProtectedPath(path) || !this.texts.has(path)) return
+      if (scope === 'styles' && extensionOf(path) !== 'css') return
+      if (scope === 'metadata' && !this.isStructuralFile(path)) return
+      if (pathFilter && !path.includes(pathFilter)) return
+      seen.add(path)
+      ordered.push(path)
+    }
+
+    if (scope === 'spine') {
+      for (const path of spineOrder) pushIfEligible(path)
+      return ordered
+    }
+
+    // For `all`, visit spine chapters first in reading order, followed by remaining text entries in archive order.
+    if (scope === 'all') {
+      for (const path of spineOrder) pushIfEligible(path)
+    }
+    for (const path of this.archive.order) pushIfEligible(path)
+    for (const path of this.texts.keys()) pushIfEligible(path)
+    return ordered
   }
 
   private toolSearchBook(args: Record<string, unknown>): AgentToolResult {
@@ -1435,17 +1682,22 @@ export class AgentWorkspace {
 
     const regex = args.regex === true
     const caseSensitive = args.caseSensitive === true
-    if (regex) {
-      try {
+    let pattern: RegExp
+    try {
+      const built = buildSearchPattern(query, { regex, caseSensitive })
+      if (!built) {
         new RegExp(query, caseSensitive ? 'g' : 'gi')
-      } catch (error) {
-        return {
-          ok: false,
-          error: `invalid regular expression: ${error instanceof Error ? error.message : String(error)}`,
-        }
+        return { ok: false, error: 'invalid search pattern' }
+      }
+      pattern = built
+    } catch (error) {
+      return {
+        ok: false,
+        error: `invalid regular expression: ${error instanceof Error ? error.message : String(error)}`,
       }
     }
 
+    const mode = args.mode === 'text' ? 'text' : 'raw'
     const scope =
       args.scope === 'spine' || args.scope === 'styles' || args.scope === 'metadata' ? args.scope : 'all'
     const pathFilter = typeof args.pathFilter === 'string' ? args.pathFilter.trim() : ''
@@ -1453,36 +1705,131 @@ export class AgentWorkspace {
       1,
       Math.min(MAX_SEARCH_RESULTS, Math.floor(Number(args.maxResults ?? DEFAULT_SEARCH_RESULTS)) || DEFAULT_SEARCH_RESULTS),
     )
+    const offset = Math.max(0, Math.floor(Number(args.offset ?? 0)) || 0)
     const previewRadius =
       args.contextChars !== undefined
         ? Math.max(10, Math.min(200, Math.floor(Number(args.contextChars)) || 40))
-        : undefined
+        : 40
 
-    const spineSet = scope === 'spine' ? new Set(this.spinePaths()) : null
-    const files: SearchFile[] = []
-    for (const [path, text] of this.texts) {
-      if (isProtectedPath(path)) continue
-      if (scope === 'spine' && !spineSet!.has(path)) continue
-      if (scope === 'styles' && extensionOf(path) !== 'css') continue
-      if (scope === 'metadata' && !this.isStructuralFile(path)) continue
-      if (pathFilter && !path.includes(pathFilter)) continue
-      files.push({ path, text })
+    const formatSnippet = (source: string, matchIndex: number, matchLen: number): string => {
+      const start = Math.max(0, matchIndex - previewRadius)
+      const end = Math.min(source.length, matchIndex + matchLen + previewRadius)
+      const snippet = source.slice(start, end).replace(/\s+/g, ' ').trim()
+      return `${start > 0 ? '…' : ''}${snippet}${end < source.length ? '…' : ''}`
     }
 
-    const result = searchBook(files, query, { regex, caseSensitive, maxResults, previewRadius })
+    const candidatePaths = this.orderedSearchPaths(scope, pathFilter)
+    const matches: Array<{ path: string; line: number; column: number; preview: string }> = []
+    const fileCounts: Array<{ path: string; count: number }> = []
+    let matchedFiles = 0
+    let totalMatches = 0
+    let totalMatchesCapped = false
+    const windowEnd = offset + maxResults
+
+    for (const path of candidatePaths) {
+      if (totalMatchesCapped) break
+      const text = this.texts.get(path)
+      if (!text) continue
+
+      let fileMatchCount = 0
+      const useTextBlocks = mode === 'text' && HTML_EXTENSIONS.has(extensionOf(path))
+
+      if (useTextBlocks) {
+        const blocks = extractReadableBlocks(text, path)
+        for (const block of blocks) {
+          if (totalMatchesCapped) break
+          pattern.lastIndex = 0
+          let match: RegExpExecArray | null = pattern.exec(block.text)
+          while (match) {
+            if (match[0].length === 0) {
+              pattern.lastIndex += 1
+            } else {
+              const globalIdx = totalMatches
+              totalMatches += 1
+              fileMatchCount += 1
+              if (globalIdx >= offset && globalIdx < windowEnd) {
+                matches.push({
+                  path,
+                  line: block.line,
+                  column: match.index + 1,
+                  preview: formatSnippet(block.text, match.index, match[0].length),
+                })
+              }
+              if (totalMatches >= MAX_SEARCH_COUNT_CAP && globalIdx >= windowEnd - 1) {
+                totalMatchesCapped = true
+                break
+              }
+            }
+            match = pattern.exec(block.text)
+          }
+        }
+      } else {
+        pattern.lastIndex = 0
+        let cursor = 0
+        let currentLine = 1
+        let lineStart = 0
+        let match: RegExpExecArray | null = pattern.exec(text)
+        while (match) {
+          if (match[0].length === 0) {
+            pattern.lastIndex += 1
+          } else {
+            const globalIdx = totalMatches
+            totalMatches += 1
+            fileMatchCount += 1
+            if (globalIdx >= offset && globalIdx < windowEnd) {
+              while (cursor < match.index) {
+                const nl = text.indexOf('\n', cursor)
+                if (nl === -1 || nl >= match.index) {
+                  cursor = match.index
+                  break
+                }
+                currentLine += 1
+                lineStart = nl + 1
+                cursor = lineStart
+              }
+              matches.push({
+                path,
+                line: currentLine,
+                column: match.index - lineStart + 1,
+                preview: formatSnippet(text, match.index, match[0].length),
+              })
+            }
+            if (totalMatches >= MAX_SEARCH_COUNT_CAP && globalIdx >= windowEnd - 1) {
+              totalMatchesCapped = true
+              break
+            }
+          }
+          match = pattern.exec(text)
+        }
+      }
+
+      if (fileMatchCount > 0) {
+        matchedFiles += 1
+        if (fileCounts.length < MAX_SEARCH_FILE_COUNTS) {
+          fileCounts.push({ path, count: fileMatchCount })
+        }
+      }
+    }
+
+    const truncated = totalMatchesCapped || offset + matches.length < totalMatches
+    const nextOffset = truncated ? offset + matches.length : null
+
     return {
       ok: true,
       data: {
         query,
         scope,
-        count: result.matches.length,
-        truncated: result.truncated,
-        matches: result.matches.map((match) => ({
-          path: match.path,
-          line: match.line,
-          column: match.column,
-          preview: match.preview,
-        })),
+        mode,
+        offset,
+        count: matches.length,
+        totalMatches,
+        ...(totalMatchesCapped ? { totalMatchesCapped: true } : {}),
+        matchedFiles,
+        fileCounts,
+        ...(matchedFiles > MAX_SEARCH_FILE_COUNTS ? { fileCountsTruncated: true } : {}),
+        truncated,
+        nextOffset,
+        matches,
       },
     }
   }
@@ -2246,13 +2593,46 @@ export class AgentWorkspace {
   private toolScanHeadings(args: Record<string, unknown>): AgentToolResult {
     const levels = parseLevels(args.levels)
     const includeUntitledSpine = args.includeUntitledSpine === true
-    const all = scanBookHeadings(this.pkg, this.texts, this.codec, { levels, includeUntitledSpine })
-    const truncated = all.length > 500
-    const headings = truncated ? all.slice(0, 500) : all
+
+    let targetPaths: string[] | undefined
+    const requestedPaths: string[] = []
+    if (typeof args.path === 'string' && args.path.trim()) {
+      requestedPaths.push(args.path.trim())
+    }
+    if (Array.isArray(args.paths)) {
+      for (const item of args.paths) {
+        if (typeof item === 'string' && item.trim()) requestedPaths.push(item.trim())
+      }
+    }
+    if (requestedPaths.length > 0) {
+      const unique = Array.from(new Set(requestedPaths))
+      for (const p of unique) {
+        if (!this.texts.has(p)) {
+          return this.archive.entries.has(p)
+            ? { ok: false, error: `${p} is a binary file` }
+            : { ok: false, error: `file not found: ${p}` }
+        }
+      }
+      targetPaths = unique
+    }
+
+    const offset = Math.max(0, Math.floor(Number(args.offset ?? 0)) || 0)
+    const limit = Math.max(1, Math.min(500, Math.floor(Number(args.limit ?? 500)) || 500))
+
+    const all = scanBookHeadings(this.pkg, this.texts, this.codec, {
+      levels,
+      includeUntitledSpine,
+      paths: targetPaths,
+    })
+    const headings = all.slice(offset, offset + limit)
+    const truncated = offset + headings.length < all.length
     return {
       ok: true,
       data: {
         count: all.length,
+        returnedCount: headings.length,
+        offset,
+        nextOffset: truncated ? offset + headings.length : null,
         truncated,
         headings,
       },

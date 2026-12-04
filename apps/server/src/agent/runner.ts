@@ -241,7 +241,9 @@ export function normalizeToolCallId(raw: string, fallbackIndex: number): string 
   return cleaned.length > 0 ? cleaned : `tc_${fallbackIndex}`
 }
 
-function capToolResultForStorage(result: AgentToolResult): AgentToolResult {
+const TRUNCATABLE_ARRAY_KEYS = ['files', 'headings', 'matches', 'entries', 'references', 'anchors', 'issues'] as const
+
+export function capToolResultForStorage(result: AgentToolResult): AgentToolResult {
   let serialized: string
   try {
     serialized = JSON.stringify(result)
@@ -250,19 +252,68 @@ function capToolResultForStorage(result: AgentToolResult): AgentToolResult {
   }
   if (serialized.length <= MAX_STORED_TOOL_RESULT_CHARS) return result
 
-  // Preserve key metadata while capping oversized string fields inside `data`.
+  const fits = (candidate: AgentToolResult): boolean => {
+    try {
+      return JSON.stringify(candidate).length <= MAX_STORED_TOOL_RESULT_CHARS
+    } catch {
+      return false
+    }
+  }
+
+  // Preserve key metadata while capping oversized string or list fields inside `data`.
   if (result.data && typeof result.data === 'object' && !Array.isArray(result.data)) {
     const copy: Record<string, unknown> = { ...(result.data as Record<string, unknown>) }
-    if (typeof copy.content === 'string' && copy.content.length > 24_000) {
-      copy.content = `${copy.content.slice(0, 24_000)}\n...(已截断以控制历史体积)`
+
+    if (typeof copy.content === 'string' && copy.content.length > 0) {
+      const rawContent = copy.content
+      const suffix = '\n...(已截断以控制历史体积)'
       copy.truncated = true
-    }
-    try {
-      if (JSON.stringify({ ok: result.ok, data: copy }).length <= MAX_STORED_TOOL_RESULT_CHARS) {
+      let lo = 0
+      let hi = Math.min(rawContent.length, 24_000)
+      let best = 0
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        copy.content = `${rawContent.slice(0, mid)}${suffix}`
+        if (fits({ ok: result.ok, data: copy })) {
+          best = mid
+          lo = mid + 1
+        } else {
+          hi = mid - 1
+        }
+      }
+      copy.content = `${rawContent.slice(0, best)}${suffix}`
+      if (fits({ ok: result.ok, data: copy })) {
         return { ok: result.ok, data: copy }
       }
-    } catch {
-      // fall through
+    }
+
+    let trimmedAnyList = false
+    for (const key of TRUNCATABLE_ARRAY_KEYS) {
+      const list = copy[key]
+      if (!Array.isArray(list) || list.length === 0) continue
+      if (fits({ ok: result.ok, data: copy })) return { ok: result.ok, data: copy }
+      copy.truncatedForStorage = true
+      let lo = 0
+      let hi = list.length - 1
+      let best = 0
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        copy[key] = list.slice(0, mid)
+        if (fits({ ok: result.ok, data: copy })) {
+          best = mid
+          lo = mid + 1
+        } else {
+          hi = mid - 1
+        }
+      }
+      copy[key] = list.slice(0, best)
+      trimmedAnyList = true
+      if (fits({ ok: result.ok, data: copy })) {
+        return { ok: result.ok, data: copy }
+      }
+    }
+    if (trimmedAnyList && fits({ ok: result.ok, data: copy })) {
+      return { ok: result.ok, data: copy }
     }
   }
   return {
@@ -597,16 +648,38 @@ function buildCompactionTranscript(
 /**
  * Prunes oversized read-only tool results inside an active multi-step `streamText` loop
  * when accumulated in-turn tool outputs exceed 80% of the context window.
+ * Preserves `argsSummary` and `summary` so the model remembers which files/ranges it already read.
  */
-function pruneInTurnStepMessages(messages: ModelMessage[], contextWindow: number, systemPrompt: string): ModelMessage[] {
+export function pruneInTurnStepMessages(
+  messages: ModelMessage[],
+  contextWindow: number,
+  systemPrompt: string,
+  stepMetaByCallId?: ReadonlyMap<string, { argsSummary: string; summary: string }>,
+): ModelMessage[] {
   const threshold = Math.floor(contextWindow * AUTO_COMPACT_RATIO)
   const currentEst = estimatePromptTokens({ system: systemPrompt, messages, includeToolsOverhead: true })
   if (currentEst <= threshold) return messages
 
   // Locate indices of `tool` messages; keep the newest 2 tool messages verbatim and fold older large read-only outputs.
   const toolMsgIndices: number[] = []
+  const callArgsSummaryById = new Map<string, string>()
   for (let i = 0; i < messages.length; i += 1) {
-    if (messages[i]?.role === 'tool') toolMsgIndices.push(i)
+    const msg = messages[i]
+    if (!msg) continue
+    if (msg.role === 'tool') {
+      toolMsgIndices.push(i)
+    } else if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (!part || typeof part !== 'object' || part.type !== 'tool-call') continue
+        const callId = typeof part.toolCallId === 'string' ? part.toolCallId : ''
+        const name = String(part.toolName ?? '') as AgentToolName
+        if (!callId || !isReadOnlyAgentTool(name)) continue
+        const rawInput = part.input && typeof part.input === 'object' && !Array.isArray(part.input)
+          ? (part.input as Record<string, unknown>)
+          : {}
+        callArgsSummaryById.set(callId, summarizeArgs(name, rawInput))
+      }
+    }
   }
   if (toolMsgIndices.length <= 2) return messages
   const foldableIndices = new Set(toolMsgIndices.slice(0, -2))
@@ -620,6 +693,10 @@ function pruneInTurnStepMessages(messages: ModelMessage[], contextWindow: number
       if (!isReadOnlyAgentTool(toolName)) return part
       const size = estimateMessageTokens({ role: 'tool', content: [part] })
       if (size < 200) return part
+      const callId = typeof part.toolCallId === 'string' ? part.toolCallId : ''
+      const meta = callId ? stepMetaByCallId?.get(callId) : undefined
+      const argsSummary = meta?.argsSummary ?? (callId ? callArgsSummaryById.get(callId) : undefined)
+      const summary = meta?.summary
       changed = true
       return {
         ...part,
@@ -628,6 +705,8 @@ function pruneInTurnStepMessages(messages: ModelMessage[], contextWindow: number
           value: {
             compacted: true,
             tool: toolName,
+            ...(argsSummary ? { argsSummary } : {}),
+            ...(summary ? { summary } : {}),
             note: '本轮较早步骤的只读结果已折叠以维持上下文窗口；如需原文请重新读取。',
           },
         },
@@ -640,15 +719,26 @@ function pruneInTurnStepMessages(messages: ModelMessage[], contextWindow: number
 
 function summarizeArgs(name: AgentToolName, args: Record<string, unknown>): string {
   switch (name) {
-    case 'list_files':
-      return '列出全书文件'
+    case 'list_files': {
+      const filter = typeof args.filter === 'string' && args.filter !== 'all' ? `（${args.filter}）` : ''
+      const pathFilter = typeof args.pathFilter === 'string' && args.pathFilter.trim() ? `「${args.pathFilter.trim()}」` : ''
+      return `列出书籍文件${filter}${pathFilter}`
+    }
     case 'read_file': {
-      const range = args.startLine || args.endLine ? `:${args.startLine ?? 1}-${args.endLine ?? ''}` : ''
+      const range =
+        args.blockOffset !== undefined
+          ? ` [block ${args.blockOffset}+]`
+          : args.startLine || args.endLine
+            ? `:${args.startLine ?? 1}-${args.endLine ?? ''}`
+            : ''
       const viewTag = args.view === 'text' ? '（纯文本）' : ''
       return `${String(args.path ?? '')}${range}${viewTag}`
     }
-    case 'search_book':
-      return `「${String(args.query ?? '').slice(0, 40)}」`
+    case 'search_book': {
+      const modeTag = args.mode === 'text' ? '（纯文本）' : ''
+      const pageTag = typeof args.offset === 'number' && args.offset > 0 ? ` #${args.offset}+` : ''
+      return `「${String(args.query ?? '').slice(0, 40)}」${modeTag}${pageTag}`
+    }
     case 'lint_book':
       return '全书结构检查'
     case 'get_metadata':
@@ -657,7 +747,13 @@ function summarizeArgs(name: AgentToolName, args: Record<string, unknown>): stri
       return '读取书籍目录'
     case 'scan_headings': {
       const levels = Array.isArray(args.levels) ? `h${args.levels.join('/h')}` : 'h1–h6'
-      return `扫描正文标题（${levels}）`
+      const target =
+        typeof args.path === 'string' && args.path.trim()
+          ? ` ${args.path.trim()}`
+          : Array.isArray(args.paths) && args.paths.length > 0
+            ? ` ${args.paths.length} 章`
+            : ''
+      return `扫描正文标题（${levels}）${target}`
     }
     case 'list_anchors':
       return String(args.path ?? '')
@@ -730,14 +826,20 @@ function summarizeResult(name: AgentToolName, ok: boolean, data: unknown, error?
   if (!ok) return error ? error.slice(0, 120) : '执行失败'
   const record = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
   switch (name) {
-    case 'list_files':
-      return `共 ${Array.isArray(record.files) ? record.files.length : 0} 个文件`
+    case 'list_files': {
+      const shown = Array.isArray(record.files) ? record.files.length : 0
+      const total = typeof record.totalFileCount === 'number' ? record.totalFileCount : shown
+      return shown < total ? `列出 ${shown} / ${total} 个文件` : `共 ${shown} 个文件`
+    }
     case 'read_file':
       return record.view === 'text'
-        ? `纯文本 L${record.startLine ?? 1}–${record.endLine ?? 0}（共 ${record.totalBlocks ?? 0} 段）`
+        ? `纯文本 L${record.startLine ?? 1}–${record.endLine ?? 0}（第 ${Number(record.startBlock ?? 0) + 1}–${Number(record.endBlock ?? 0) + 1} / ${record.totalBlocks ?? 0} 段）`
         : `第 ${record.startLine ?? 1}–${record.endLine ?? 0} / ${record.totalLines ?? 0} 行`
-    case 'search_book':
-      return `命中 ${record.count ?? 0} 处${record.truncated ? '（已截断）' : ''}`
+    case 'search_book': {
+      const total = typeof record.totalMatches === 'number' ? record.totalMatches : Number(record.count ?? 0)
+      const files = typeof record.matchedFiles === 'number' ? `（${record.matchedFiles} 个文件）` : ''
+      return `命中 ${total} 处${files}${record.truncated ? '，本页已截断' : ''}`
+    }
     case 'lint_book':
       return `发现 ${record.count ?? 0} 项问题`
     case 'get_metadata':
@@ -917,7 +1019,15 @@ function buildSdkTools(
     archive: EpubArchive
     loadBinary?: (path: string) => Promise<Uint8Array | null>
   },
+  stepMetaByCallId?: Map<string, { argsSummary: string; summary: string }>,
 ) {
+  function recordStepMeta(rawCallId: string | undefined, callId: string, argsSummary: string, summary: string) {
+    if (!stepMetaByCallId) return
+    const entry = { argsSummary, summary }
+    stepMetaByCallId.set(callId, entry)
+    if (rawCallId && rawCallId !== callId) stepMetaByCallId.set(rawCallId, entry)
+  }
+
   function run(name: AgentToolName, args: Record<string, unknown>, toolCallId?: string) {
     if (abortSignal?.aborted) throw createAbortError()
     const id = randomUUID()
@@ -926,6 +1036,7 @@ function buildSdkTools(
     emit({ type: 'tool_start', id, name, argsSummary })
     const result = workspace.executeTool(name, args)
     const summary = summarizeResult(name, result.ok, result.data, result.error)
+    recordStepMeta(toolCallId, callId, argsSummary, summary)
     records.push({ id, name, argsSummary, ok: result.ok, summary })
     steps.push({
       type: 'tool',
@@ -1007,6 +1118,7 @@ function buildSdkTools(
     }
 
     const summary = summarizeResult('inspect_image', storedResult.ok, storedResult.data, storedResult.error)
+    recordStepMeta(toolCallId, callId, argsSummary, summary)
     records.push({ id, name: 'inspect_image', argsSummary, ok: storedResult.ok, summary })
     // Never persist raw base64 image payloads into `stepsJson`; keep history lightweight and provider-neutral.
     steps.push({
@@ -1027,21 +1139,33 @@ function buildSdkTools(
   const allTools = {
     list_files: tool({
       description:
-        '列出当前 EPUB 的元数据概要、样式表清单、spine 阅读顺序和全部文件路径、类型、行数、正文字数、关联样式表与真实字节大小。',
-      inputSchema: z.object({}),
-      execute: async (_input, options) => run('list_files', {}, options?.toolCallId),
+        '列出当前 EPUB 的元数据概要、样式表清单、spine 阅读顺序和文件路径、类型、行数、章节首标题预览、正文字数、关联样式表与真实字节大小。大书可传 filter（spine/images/styles/other）或 pathFilter 缩减返回体积。',
+      inputSchema: z.object({
+        filter: z
+          .enum(['all', 'spine', 'images', 'styles', 'other'])
+          .optional()
+          .describe('按分类过滤文件列表：all 全部（默认）、spine 仅正文章节（按阅读顺序）、images 仅图片、styles 仅样式表、other 其他文件'),
+        pathFilter: z.string().optional().describe('仅列出路径包含该子串的文件'),
+      }),
+      execute: async (input, options) => run('list_files', input, options?.toolCallId),
     }),
     read_file: tool({
       description:
-        '按行分页读取指定文本文件（默认 200 行，最多 400 行 / 24KB）。支持 view: "text" 提取带原文行号的纯文本段落以便高效校对长章；遇单行超长压缩文件支持 charOffset 分片读取。',
+        '分页读取指定文本文件。raw 模式默认每次读 200 行（最多 400 行 / 24KB），超长单行可用 charOffset 分片；view: "text" 模式不受 200 行限制，不传 endLine 时按 24KB 自动尽可能多读带 L行号 前缀的正文纯文本（保留短公式/TeX 摘要与解析后图片路径），支持 blockOffset 翻页以适配单行压缩或同行多段章节。',
       inputSchema: z.object({
         path: z.string().describe('EPUB 内文件路径，如 OEBPS/Text/ch001.xhtml'),
         startLine: z.number().int().min(1).optional().describe('起始行号（1-based）'),
-        endLine: z.number().int().min(1).optional().describe('结束行号（1-based，含）'),
+        endLine: z.number().int().min(1).optional().describe('结束行号（1-based，含）；view: "text" 下省略时会自动按 24KB 上限尽可能多读'),
         view: z
           .enum(['raw', 'text'])
           .optional()
-          .describe('raw 返回带行号的原始源码（默认）；text 返回带 L行号 前缀的正文纯文本与 [h1]/[公式]/[图片] 占位'),
+          .describe('raw 返回带行号的原始源码（默认）；text 返回带 L行号 前缀的正文纯文本与 [h1]/[公式: ...]/[图片: 路径 | alt="..."] 标记'),
+        blockOffset: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe('仅 view: "text" 模式下用于按段落索引翻页（0-based，传入上次返回的 nextBlockOffset）'),
         charOffset: z
           .number()
           .int()
@@ -1059,17 +1183,23 @@ function buildSdkTools(
       execute: async (input, options) => run('read_file', input, options?.toolCallId),
     }),
     search_book: tool({
-      description: '在全书文本文件中检索字符串或正则表达式，返回路径、行号与前后文预览。无效正则会直接报错。',
+      description:
+        '按阅读顺序优先检索全书文本文件中的字符串或正则表达式，返回路径、行号、前后文预览、总命中数（totalMatches）与各文件命中分布（fileCounts），支持 offset 分页。传 mode: "text" 可在去标签正文上搜索跨行内标签词句并避免 HTML 属性噪音。无效正则会直接报错。',
       inputSchema: z.object({
         query: z.string().min(1).describe('搜索关键词或正则表达式'),
+        mode: z
+          .enum(['raw', 'text'])
+          .optional()
+          .describe('raw 检索原始源码（默认）；text 在去标签后的正文纯文本块上检索（跨 <em>/<span> 等行内标签且返回源行号）'),
         regex: z.boolean().optional().describe('是否启用正则表达式'),
         caseSensitive: z.boolean().optional().describe('是否区分大小写'),
         scope: z
           .enum(['all', 'spine', 'styles', 'metadata'])
           .optional()
-          .describe('搜索范围：all 全部文本（默认）、spine 仅正文章节、styles 仅 CSS、metadata 仅 OPF/目录'),
+          .describe('搜索范围：all 全部文本（默认，正文章节按阅读顺序优先）、spine 仅正文章节、styles 仅 CSS、metadata 仅 OPF/目录'),
         pathFilter: z.string().optional().describe('仅搜索路径包含该子串的文件'),
-        maxResults: z.number().int().min(1).max(100).optional().describe('最大返回条数，默认 40'),
+        offset: z.number().int().min(0).optional().describe('跳过前 N 条命中用于翻页（0-based，传上次返回的 nextOffset）'),
+        maxResults: z.number().int().min(1).max(100).optional().describe('单页最大返回条数，默认 40'),
         contextChars: z.number().int().min(10).max(200).optional().describe('前后文预览字符半径，默认 40'),
       }),
       execute: async (input, options) => run('search_book', input, options?.toolCallId),
@@ -1090,12 +1220,16 @@ function buildSdkTools(
       execute: async (_input, options) => run('get_toc', {}, options?.toolCallId),
     }),
     scan_headings: tool({
-      description: '按阅读顺序扫描 spine 各章的 h1–h6 正文标题、所在行号与现有 id 锚点，便于定位、拆章或核对目录。',
+      description: '按阅读顺序扫描 spine 各章（或指定章节）的 h1–h6 正文标题、所在行号与现有 id 锚点，支持 offset/limit 翻页，便于定位、拆章或核对目录。',
       inputSchema: z.object({
         levels: z
           .array(z.number().int().min(1).max(6))
           .optional()
           .describe('要扫描的标题级别数组，如 [1, 2, 3]，默认全部 h1–h6'),
+        path: z.string().optional().describe('可选：仅扫描单个指定章节路径'),
+        paths: z.array(z.string().min(1)).optional().describe('可选：仅扫描指定的多个章节路径'),
+        offset: z.number().int().min(0).optional().describe('跳过前 N 个标题用于翻页（0-based）'),
+        limit: z.number().int().min(1).max(500).optional().describe('单次最多返回标题数，默认 500'),
         includeUntitledSpine: z.boolean().optional().describe('是否包含无匹配标题的 spine 章节'),
       }),
       execute: async (input, options) => run('scan_headings', input, options?.toolCallId),
@@ -1404,6 +1538,7 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
     checkXml: nodeCheckXml,
     overlay: options.overlay,
     entrySizes: options.entrySizes,
+    readOnly: approvalMode === 'ask',
   })
 
   // Seed unapplied pending proposal onto the working copy (unless ask-mode or user drifted files).
@@ -1673,18 +1808,29 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
     })
 
     const maxSteps = normalizeMaxToolSteps(options.maxSteps)
+    const stepMetaByCallId = new Map<string, { argsSummary: string; summary: string }>()
     const result = streamText({
       model,
       system: systemPrompt,
       messages,
-      tools: buildSdkTools(workspace, toolCalls, steps, emit, approvalMode, options.abortSignal, handleWriteSuccess, {
-        archive: options.archive,
-        loadBinary: options.loadBinary,
-      }),
+      tools: buildSdkTools(
+        workspace,
+        toolCalls,
+        steps,
+        emit,
+        approvalMode,
+        options.abortSignal,
+        handleWriteSuccess,
+        {
+          archive: options.archive,
+          loadBinary: options.loadBinary,
+        },
+        stepMetaByCallId,
+      ),
       stopWhen: maxSteps > 0 ? stepCountIs(maxSteps) : () => false,
       prepareStep: ({ messages: stepMessages, stepNumber }) => {
         if (stepNumber < 2) return undefined
-        const pruned = pruneInTurnStepMessages(stepMessages, contextWindow, systemPrompt)
+        const pruned = pruneInTurnStepMessages(stepMessages, contextWindow, systemPrompt, stepMetaByCallId)
         return pruned === stepMessages ? undefined : { messages: pruned }
       },
       abortSignal: options.abortSignal,
