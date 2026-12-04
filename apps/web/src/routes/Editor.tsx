@@ -108,6 +108,7 @@ import {
   wrapInlineTag,
   wrapList,
 } from '../editor/codeActions'
+import { buildUniqueAssetTarget, defaultAltForAssetPath } from '../editor/pastedImage'
 import { formatShortcut, HEADING_SHORTCUTS, matchHeadingShortcut, type HeadingShortcutTag } from '../editor/shortcuts'
 import { mediaTypeFromExtension, mediaTypeOf } from '../preview/render'
 import { spinePaths } from '../diff/document'
@@ -232,6 +233,7 @@ function codeFileKindOf(path: string | null): CodeFileKind {
 }
 
 const encoder = new TextEncoder()
+const decoder = new TextDecoder()
 
 function lineOf(text: string, offset: number): number {
   let line = 1
@@ -2085,51 +2087,105 @@ export function Editor({ bookId }: { bookId: string }) {
     [syncDirtyFromBaseline, syncDurability],
   )
 
-  const importAsset = useCallback(
-    async (file: File) => {
-      const current = bookRef.current
-      if (!current) return
-      const bytes = new Uint8Array(await file.arrayBuffer())
+  const importAssetBytes = useCallback(
+    (input: {
+      bytes: Uint8Array
+      name: string
+      mediaType?: string
+      fallbackStem?: string
+    }): { path: string; bytes: Uint8Array; mediaType: string } | null => {
       const latest = bookRef.current
-      if (!latest) return
-      const baseDir = dirname(latest.pkg.opfPath)
-      const safeName = file.name.replace(/[^\w.\-]+/g, '_')
-      let target = `${baseDir}/media/${safeName}`
-      let counter = 1
-      while (latest.archive.entries.has(target)) {
-        target = `${baseDir}/media/${counter}_${safeName}`
-        counter += 1
-      }
-      const href = target.slice(baseDir.length + 1)
-      const id = href.replace(/[/.\-]+/g, '_')
+      if (!latest) return null
+      const opfPath = latest.pkg.opfPath
+      const initialMediaType = input.mediaType?.trim() || mediaTypeFromExtension(input.name)
+      const { target, href, id } = buildUniqueAssetTarget({
+        opfPath,
+        rawName: input.name,
+        mediaType: initialMediaType,
+        existingPaths: latest.archive.entries,
+        fallbackStem: input.fallbackStem,
+      })
 
-      const mediaType = file.type || mediaTypeFromExtension(target)
-      const opf = texts.current.get(latest.pkg.opfPath) ?? ''
+      const mediaType = input.mediaType?.trim() || mediaTypeFromExtension(target)
+      const opf = texts.current.get(opfPath) ?? ''
       const nextOpf = addManifestItem(opf, { id, href, mediaType }, browserXmlCodec)
-      texts.current.set(latest.pkg.opfPath, nextOpf)
+      texts.current.set(opfPath, nextOpf)
 
       const entries = new Map(latest.archive.entries)
-      entries.set(target, bytes)
+      entries.set(opfPath, encoder.encode(nextOpf))
+      entries.set(target, input.bytes)
       const order = latest.archive.order.includes(target) ? latest.archive.order : [...latest.archive.order, target]
       const archive = { order, entries }
+      const pkg = parsePackage(nextOpf, opfPath, browserXmlParser)
+
+      const isText = isTextEntry(target)
+      const localBinaries = new Map(latest.localBinaries)
+      if (isText) {
+        texts.current.set(target, decoder.decode(input.bytes))
+      } else {
+        localBinaries.set(target, { bytes: input.bytes, mediaType })
+      }
+
       const entryMeta = new Map(latest.entryMeta)
       entryMeta.set(target, {
         path: target,
-        isText: false,
+        isText,
         mediaType,
-        byteSize: bytes.byteLength,
+        byteSize: input.bytes.byteLength,
         sha256: null,
       })
-      const localBinaries = new Map(latest.localBinaries)
-      localBinaries.set(target, { bytes, mediaType })
-      const next = { ...latest, archive, groups: groupFiles(latest.pkg, archive), entryMeta, localBinaries }
+
+      const next: LoadedBook = {
+        ...latest,
+        archive,
+        pkg,
+        texts: texts.current,
+        groups: groupFiles(pkg, archive),
+        entryMeta,
+        localBinaries,
+      }
       bookRef.current = next
       setBook(next)
       const summary = syncDirtyFromBaseline(next)
       syncDurability(summary)
       // Binary entries are not editable, so they stay out of the tab strip.
+      return { path: target, bytes: input.bytes, mediaType }
     },
     [syncDirtyFromBaseline, syncDurability],
+  )
+
+  const importAsset = useCallback(
+    async (
+      file: File,
+      options?: { fallbackStem?: string },
+    ): Promise<{ path: string; bytes: Uint8Array; mediaType: string } | null> => {
+      if (!bookRef.current) return null
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      return importAssetBytes({
+        bytes,
+        name: file.name,
+        mediaType: file.type,
+        fallbackStem: options?.fallbackStem,
+      })
+    },
+    [importAssetBytes],
+  )
+
+  const importImagesForChapter = useCallback(
+    async (chapterPath: string, files: File[]): Promise<Array<{ relativeHref: string; alt: string }>> => {
+      const results: Array<{ relativeHref: string; alt: string }> = []
+      const base = dirname(chapterPath)
+      for (const file of files) {
+        const imported = await importAsset(file, { fallbackStem: 'pasted-image' })
+        if (!imported) continue
+        results.push({
+          relativeHref: relativePath(base, imported.path),
+          alt: defaultAltForAssetPath(imported.path),
+        })
+      }
+      return results
+    },
+    [importAsset],
   )
 
   useEffect(() => {
@@ -3252,6 +3308,7 @@ export function Editor({ bookId }: { bookId: string }) {
                         ? (tag) => codePaneHandleRef.current?.applyTransform((doc, from, to) => wrapBlockTag(doc, from, to, tag))
                         : undefined
                     }
+                    onImportImages={previewable ? (files) => importImagesForChapter(active, files) : undefined}
                     onChange={(value) => handleChange(active, value)}
                   />
                   {showWysiwyg ? (
@@ -3271,6 +3328,8 @@ export function Editor({ bookId }: { bookId: string }) {
                       onSplitAtCursor={(xhtml, offset) => handleSplitAtCursor(offset, xhtml)}
                       onShortcut={handleWysiwygShortcut}
                       onSelectionChange={(text) => updateSelection('wysiwyg', text, { path: active })}
+                      onImportImage={importAsset}
+                      onImportImageBytes={importAssetBytes}
                     />
                   ) : null}
                 </>
