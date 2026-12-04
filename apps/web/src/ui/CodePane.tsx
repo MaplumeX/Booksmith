@@ -6,10 +6,15 @@ import { EditorView, keymap } from '@codemirror/view'
 import { search, searchKeymap } from '@codemirror/search'
 import { basicSetup } from 'codemirror'
 import { useCallback, useEffect, useRef } from 'react'
-import type { CodeEditResult } from '../editor/codeActions'
+import { insertImageTag, type CodeEditResult } from '../editor/codeActions'
 import { createEpubCompletionSource, type EpubCompletionData } from '../editor/epubCompletion'
 import { mapLfOffsetToSource, normalizeEol, restoreEol } from '../editor/eol'
 import { languageFor } from '../editor/languages'
+import {
+  extractImageFilesFromDataTransfer,
+  extractSingleImageAltFromHtml,
+  shouldInterceptHtmlPasteWithFiles,
+} from '../editor/pastedImage'
 import { HEADING_SHORTCUTS, type HeadingShortcutTag } from '../editor/shortcuts'
 import { editorTheme } from '../editor/theme'
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu'
@@ -48,6 +53,7 @@ interface CodePaneProps {
   onFormatDocument?: () => void
   onWrapBlock?: (tag: HeadingShortcutTag) => void
   completionData?: EpubCompletionData | null
+  onImportImages?: (files: File[]) => Promise<Array<{ relativeHref: string; alt: string }>>
   contextMenuItems?: ContextMenuEntry[]
   handleRef?: React.MutableRefObject<CodePaneHandle | null>
   visible?: boolean
@@ -95,6 +101,7 @@ export function CodePane({
   onFormatDocument,
   onWrapBlock,
   completionData,
+  onImportImages,
   contextMenuItems,
   handleRef,
   visible = true,
@@ -122,6 +129,7 @@ export function CodePane({
   const onFormatDocumentRef = useRef(onFormatDocument)
   const onWrapBlockRef = useRef(onWrapBlock)
   const completionDataRef = useRef<EpubCompletionData | null>(completionData ?? null)
+  const onImportImagesRef = useRef(onImportImages)
   const latest = useRef({ path, content })
   onChangeRef.current = onChange
   onNavigateRef.current = onNavigate
@@ -131,6 +139,7 @@ export function CodePane({
   onFormatDocumentRef.current = onFormatDocument
   onWrapBlockRef.current = onWrapBlock
   completionDataRef.current = completionData ?? null
+  onImportImagesRef.current = onImportImages
   latest.current = { path, content }
 
   const computeSourceOffset = useCallback((instance: EditorView): number => {
@@ -300,6 +309,74 @@ export function CodePane({
               if (!target) return false
               event.preventDefault()
               onNavigateRef.current?.(target)
+              return true
+            },
+            paste(event, editor) {
+              const handler = onImportImagesRef.current
+              if (!handler) return false
+              const files = extractImageFilesFromDataTransfer(event.clipboardData)
+              if (files.length === 0) return false
+              const html = event.clipboardData?.getData('text/html') ?? ''
+              if (html && !shouldInterceptHtmlPasteWithFiles(html)) return false
+              event.preventDefault()
+              const targetPath = forPath
+              const { from, to } = editor.state.selection.main
+              const htmlAlt = files.length === 1 ? extractSingleImageAltFromHtml(html) : ''
+              void handler(files).then((imported) => {
+                if (imported.length === 0) return
+                if (view.current !== editor || shownPath.current !== targetPath) return
+                const docLen = editor.state.doc.length
+                const safeFrom = Math.min(from, docLen)
+                const safeTo = Math.min(to, docLen)
+                const tags = imported
+                  .map((item, idx) => {
+                    const alt = idx === 0 && htmlAlt ? htmlAlt : item.alt
+                    return insertImageTag('', 0, 0, item.relativeHref, alt)?.insert ?? ''
+                  })
+                  .filter(Boolean)
+                  .join('\n')
+                if (!tags) return
+                editor.dispatch({
+                  changes: { from: safeFrom, to: safeTo, insert: tags },
+                  selection: { anchor: safeFrom + tags.length },
+                  annotations: isolateHistory.of('full'),
+                  scrollIntoView: true,
+                })
+                editor.focus()
+              })
+              return true
+            },
+            dragover(event) {
+              if (!onImportImagesRef.current) return false
+              if (!event.dataTransfer?.types.includes('Files')) return false
+              event.preventDefault()
+              return true
+            },
+            drop(event, editor) {
+              const handler = onImportImagesRef.current
+              if (!handler) return false
+              const files = extractImageFilesFromDataTransfer(event.dataTransfer)
+              if (files.length === 0) return false
+              event.preventDefault()
+              const targetPath = forPath
+              const dropPos = editor.posAtCoords({ x: event.clientX, y: event.clientY }) ?? editor.state.selection.main.head
+              void handler(files).then((imported) => {
+                if (imported.length === 0) return
+                if (view.current !== editor || shownPath.current !== targetPath) return
+                const safePos = Math.min(dropPos, editor.state.doc.length)
+                const tags = imported
+                  .map((item) => insertImageTag('', 0, 0, item.relativeHref, item.alt)?.insert ?? '')
+                  .filter(Boolean)
+                  .join('\n')
+                if (!tags) return
+                editor.dispatch({
+                  changes: { from: safePos, to: safePos, insert: tags },
+                  selection: { anchor: safePos + tags.length },
+                  annotations: isolateHistory.of('full'),
+                  scrollIntoView: true,
+                })
+                editor.focus()
+              })
               return true
             },
           }),

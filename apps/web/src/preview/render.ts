@@ -9,6 +9,8 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   gif: 'image/gif',
   webp: 'image/webp',
   svg: 'image/svg+xml',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
   css: 'text/css',
   xhtml: 'application/xhtml+xml',
   html: 'text/html',
@@ -681,6 +683,7 @@ export function buildPreviewDocument(args: {
     if (editable) {
       image.setAttribute('data-booksmith-src', src)
     }
+    if (/^(data:|https?:|blob:)/i.test(src.trim())) continue
     const url = assetUrlFor(resolvePath(dirname(path), src))
     if (url) {
       image.setAttribute('src', url)

@@ -55,6 +55,7 @@ const ALLOWED_TAGS = new Set([
   'a',
   'br',
   'hr',
+  'img',
   'figure',
   'figcaption',
 ])
@@ -66,7 +67,7 @@ const TAG_ALIASES: Record<string, string> = {
   strike: 'del',
 }
 
-const VOID_TAGS = new Set(['br', 'hr'])
+const VOID_TAGS = new Set(['br', 'hr', 'img'])
 const BLOCK_CONTAINERS = new Set([
   'p',
   'h1',
@@ -288,6 +289,32 @@ export function sanitizePastedHtml(
     }
 
     if (emitted && VOID_TAGS.has(emitted)) {
+      if (emitted === 'img') {
+        const src = extractAttr(attrs, 'src')?.trim() ?? ''
+        const booksmithSrc = preserveClasses ? (extractAttr(attrs, 'data-booksmith-src')?.trim() ?? '') : ''
+        const isEmbeddedImage = /^data:image\//i.test(src) || /^blob:/i.test(src)
+        const isSafeInternalSrc =
+          preserveClasses &&
+          Boolean(src) &&
+          !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(src) &&
+          !src.startsWith('//')
+        if (isEmbeddedImage || isSafeInternalSrc || booksmithSrc) {
+          const keptAttrs: string[] = []
+          if (src) keptAttrs.push(`src="${escapeAttr(src)}"`)
+          if (booksmithSrc) keptAttrs.push(`data-booksmith-src="${escapeAttr(booksmithSrc)}"`)
+          const alt = extractAttr(attrs, 'alt')
+          if (alt !== null) keptAttrs.push(`alt="${escapeAttr(alt)}"`)
+          if (preserveClasses) {
+            const cls = extractAttr(attrs, 'class')
+            if (cls) {
+              const cleanCls = sanitizeClassAttr(cls)
+              if (cleanCls) keptAttrs.push(`class="${escapeAttr(cleanCls)}"`)
+            }
+          }
+          out += `<img ${keptAttrs.join(' ')} />`
+        }
+        continue
+      }
       out += `<${emitted} />`
       continue
     }

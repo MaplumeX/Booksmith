@@ -65,7 +65,7 @@ function groupOf(path: string, mediaType: string | undefined): FileGroup {
   const extension = extensionOf(path)
   if (extension === 'xhtml' || extension === 'html' || extension === 'htm') return 'Text'
   if (extension === 'css') return 'Styles'
-  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(extension)) return 'Images'
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'avif', 'bmp'].includes(extension)) return 'Images'
   return 'Other'
 }
 

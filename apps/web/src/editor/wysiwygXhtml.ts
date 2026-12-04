@@ -31,6 +31,7 @@ const EDITOR_ONLY_ATTRS = new Set([
   'data-booksmith-island',
   'data-booksmith-selected',
   'data-booksmith-tabindex',
+  'data-booksmith-importing',
   'data-missing',
 ])
 
