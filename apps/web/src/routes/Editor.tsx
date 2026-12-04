@@ -202,7 +202,7 @@ import { FileTree, type FileTreeSelectionRemap } from '../ui/FileTree'
 import { FontFaceDialog } from '../ui/FontFaceDialog'
 import { LinkStylesheetsDialog } from '../ui/LinkStylesheetsDialog'
 import { MediaPane } from '../ui/MediaPane'
-import { PreviewPane } from '../ui/PreviewPane'
+import { PreviewPane, type PreviewSourceClick, type SourceRevealTarget } from '../ui/PreviewPane'
 import { ProposalReviewPane } from '../ui/ProposalReviewPane'
 import { RenumberFootnotesDialog, type RenumberFootnoteTarget } from '../ui/RenumberFootnotesDialog'
 import { MetadataPanel } from '../ui/MetadataPanel'
@@ -450,6 +450,12 @@ export function Editor({ bookId }: { bookId: string }) {
   const [sidebarWidth, setSidebarWidth] = useState(440)
   const [reveal, setReveal] = useState<RevealTarget | null>(null)
   const [revealFragment, setRevealFragment] = useState<{ path: string; fragment: string; key: number } | null>(null)
+  const [previewSyncTarget, setPreviewSyncTarget] = useState<SourceRevealTarget | null>(null)
+  const syncKeyRef = useRef(0)
+  const nextSyncKey = useCallback(() => {
+    syncKeyRef.current += 1
+    return Date.now() * 1000 + (syncKeyRef.current % 1000)
+  }, [])
   const [activeTocHref, setActiveTocHref] = useState<string | null>(null)
   const tocUndoStack = useRef<
     Array<{
@@ -3731,6 +3737,11 @@ export function Editor({ bookId }: { bookId: string }) {
                     completionData={activeCompletionData}
                     contextMenuItems={codeContextItems}
                     onNavigate={navigateTo}
+                    onClickOffset={
+                      showSplitPreview && !activeReview
+                        ? (offset) => setPreviewSyncTarget({ path: active, offset, key: nextSyncKey() })
+                        : undefined
+                    }
                     onSelectionChange={(text, range) =>
                       updateSelection('code', text, {
                         path: active,
@@ -3806,8 +3817,25 @@ export function Editor({ bookId }: { bookId: string }) {
                 pkg={book.pkg}
                 resolveAsset={resolveAsset}
                 revealFragment={revealFragment}
+                revealSource={showSplitPreview && !activeReview ? previewSyncTarget : null}
                 subscribeTextChange={subscribeTextChange}
                 onSelectionChange={(text) => updateSelection('preview', text, { path: active })}
+                onClickSource={
+                  showSplitPreview && !activeReview
+                    ? (target: PreviewSourceClick) => {
+                        if (target.path !== active) return
+                        setReveal({
+                          line: target.line,
+                          column: target.column,
+                          sourceOffset: target.sourceOffset,
+                          center: true,
+                          flash: true,
+                          key: nextSyncKey(),
+                        })
+                      }
+                    : undefined
+                }
+                onNavigate={navigateTo}
               />
             </section>
           ) : null}

@@ -179,12 +179,16 @@ describe('preview & editor theme CSS', () => {
     expect(light).toContain('color-scheme: light')
     expect(light).toContain('background-color: #ffffff')
     expect(light).toContain('color: #202028')
+    expect(light).toContain('[data-booksmith-sync-flash="true"]')
+    expect(light).toContain('#edecfe')
 
     const dark = buildPreviewThemeCss('dark')
     expect(dark).toContain('color-scheme: dark')
     expect(dark).toContain('background-color: #1a1b24')
     expect(dark).toContain('color: #ececf2')
     expect(dark).toContain('color: #9c97f4')
+    expect(dark).toContain('[data-booksmith-sync-flash="true"]')
+    expect(dark).toContain('#1e1b4b')
   })
 
   it('aligns editable paper CSS with global light and dark tokens', () => {

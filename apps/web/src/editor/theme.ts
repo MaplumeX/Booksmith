@@ -204,9 +204,35 @@ export const editorTheme = [
     // 选区层在 z-index:-1（文字之下），行背景一定会盖住它，所以当前行不画背景：
     // 行号高亮 + 左侧竖条足够指认当前行，且不会跟选区抢同一块颜色。
     // CodeMirror 自带 &light/&dark 的行底纹特异性更高，必须 !important 才能清掉。
-    '.cm-activeLine': {
+    // 排除 `.cm-sync-flash`，让预览→代码跳转时的 1.2s 柔和淡出高亮可平滑播放并在结束后自动撤除。
+    // See ADR 2026-12-04-code-preview-bidirectional-sync.
+    '.cm-activeLine:not(.cm-sync-flash)': {
       backgroundColor: 'transparent !important',
       boxShadow: 'inset 2px 0 0 var(--accent)',
+    },
+    '.cm-activeLine.cm-sync-flash': {
+      boxShadow: 'inset 2px 0 0 var(--accent)',
+    },
+    '@keyframes cm-sync-flash-a': {
+      '0%, 30%': { backgroundColor: 'var(--accent-subtle)' },
+      '100%': { backgroundColor: 'transparent' },
+    },
+    '@keyframes cm-sync-flash-b': {
+      '0%, 30%': { backgroundColor: 'var(--accent-subtle)' },
+      '100%': { backgroundColor: 'transparent' },
+    },
+    '.cm-content .cm-line.cm-sync-flash': {
+      backgroundColor: 'transparent',
+      animation: 'cm-sync-flash-a 1.2s ease-out',
+    },
+    '.cm-content .cm-line.cm-sync-flash.cm-sync-flash-alt': {
+      animationName: 'cm-sync-flash-b',
+    },
+    '@media (prefers-reduced-motion: reduce)': {
+      '.cm-content .cm-line.cm-sync-flash': {
+        animation: 'none',
+        backgroundColor: 'var(--accent-subtle)',
+      },
     },
     '.cm-activeLineGutter': { backgroundColor: 'var(--accent-subtle)', color: 'var(--text)' },
     // CodeMirror 自带一条 5 类选择器的选区默认色（#d7d4f0 / #233），特异性压过普通
