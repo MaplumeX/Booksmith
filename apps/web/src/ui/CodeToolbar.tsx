@@ -48,7 +48,7 @@ interface CodeToolbarProps {
   onOpenCommandPalette: () => void
 }
 
-const IMAGE_EXTENSION = /\.(png|jpe?g|gif|webp|svg)$/i
+const IMAGE_EXTENSION = /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i
 
 /**
  * Compact single-row (`34px`) CodeMirror action strip aligned with Soft Craft Studio's frameless

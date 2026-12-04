@@ -44,6 +44,13 @@ import {
   type InlineTag,
 } from '../editor/wysiwygDom'
 import { checkXmlWellFormed, replaceBodyInXhtml, serializeEditableBody } from '../editor/wysiwygXhtml'
+import {
+  decodeDataImageUri,
+  defaultAltForAssetPath,
+  extractImageFilesFromDataTransfer,
+  extractSingleImageAltFromHtml,
+  shouldInterceptHtmlPasteWithFiles,
+} from '../editor/pastedImage'
 import { formatShortcut, matchHeadingShortcut } from '../editor/shortcuts'
 import { patchDocument, patchHead } from '../preview/patchDocument'
 import {
@@ -62,6 +69,12 @@ import { Button } from './Button'
 
 export type WysiwygShortcut = 'save' | 'close-tab' | 'next-tab' | 'prev-tab' | 'search' | 'command-palette'
 
+export interface ImportedImageAsset {
+  path: string
+  bytes: Uint8Array
+  mediaType: string
+}
+
 export interface WysiwygPaneProps {
   path: string
   content: string
@@ -78,6 +91,13 @@ export interface WysiwygPaneProps {
   onNavigateLink?: (target: { path: string; fragment: string }) => void
   onSplitAtCursor?: (xhtml: string, offset: number) => void
   onSelectionChange?: (selection: string) => void
+  onImportImage?: (file: File, options?: { fallbackStem?: string }) => Promise<ImportedImageAsset | null>
+  onImportImageBytes?: (input: {
+    bytes: Uint8Array
+    name: string
+    mediaType?: string
+    fallbackStem?: string
+  }) => ImportedImageAsset | null
 }
 
 type SelectionContext =
@@ -97,7 +117,25 @@ interface ActiveToolbarState {
 const SYNC_DEBOUNCE_MS = 300
 const UNDO_DEBOUNCE_MS = 350
 const MAX_UNDO_HISTORY = 50
-const IMAGE_EXTENSION = /\.(png|jpe?g|gif|webp|svg)$/i
+const IMAGE_EXTENSION = /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i
+
+function resolveDropRange(doc: Document, x: number, y: number): Range | null {
+  const caretRange = (doc as Document & { caretRangeFromPoint?: (px: number, py: number) => Range | null })
+    .caretRangeFromPoint?.(x, y)
+  if (caretRange && doc.body?.contains(caretRange.startContainer)) return caretRange
+  const caretPos = (
+    doc as Document & {
+      caretPositionFromPoint?: (px: number, py: number) => { offsetNode: Node; offset: number } | null
+    }
+  ).caretPositionFromPoint?.(x, y)
+  if (caretPos && doc.body?.contains(caretPos.offsetNode)) {
+    const range = doc.createRange()
+    range.setStart(caretPos.offsetNode, caretPos.offset)
+    range.collapse(true)
+    return range
+  }
+  return null
+}
 
 const DEFAULT_TOOLBAR: ActiveToolbarState = {
   block: 'p',
@@ -159,6 +197,8 @@ export function WysiwygPane({
   onNavigateLink,
   onSplitAtCursor,
   onSelectionChange,
+  onImportImage,
+  onImportImageBytes,
 }: WysiwygPaneProps) {
   const [xmlError, setXmlError] = useState<string | null>(() => {
     const check = checkXmlWellFormed(content, browserXmlParser)
@@ -208,9 +248,13 @@ export function WysiwygPane({
   const onChangeRef = useRef(onChange)
   const onShortcutRef = useRef(onShortcut)
   const onSplitAtCursorRef = useRef(onSplitAtCursor)
+  const onImportImageRef = useRef(onImportImage)
+  const onImportImageBytesRef = useRef(onImportImageBytes)
   onChangeRef.current = onChange
   onShortcutRef.current = onShortcut
   onSplitAtCursorRef.current = onSplitAtCursor
+  onImportImageRef.current = onImportImage
+  onImportImageBytesRef.current = onImportImageBytes
 
   const clearTimers = useCallback(() => {
     if (syncTimer.current !== null) {
@@ -490,16 +534,193 @@ export function WysiwygPane({
     return doc.documentElement.hasAttribute('data-booksmith-shell') || readyDocs.current.has(doc)
   }, [])
 
+  const hydrateEmbeddedImages = useCallback(
+    (doc: Document, chapterPath: string): boolean => {
+      const importBytes = onImportImageBytesRef.current
+      if (!importBytes || !doc.body) return false
+
+      const base = dirname(chapterPath)
+      let changedSync = false
+
+      for (const img of Array.from(doc.body.querySelectorAll('img'))) {
+        if (img.hasAttribute('data-booksmith-src') || img.hasAttribute('data-booksmith-importing')) continue
+        const rawSrc = (img.getAttribute('src') ?? '').trim()
+        if (!rawSrc) continue
+
+        if (/^data:image\//i.test(rawSrc)) {
+          const decoded = decodeDataImageUri(rawSrc)
+          if (!decoded) continue
+          const imported = importBytes({
+            bytes: decoded.bytes,
+            name: `pasted-image.${decoded.extension}`,
+            mediaType: decoded.mediaType,
+            fallbackStem: 'pasted-image',
+          })
+          if (!imported) continue
+          const relativeHref = relativePath(base, imported.path)
+          const imgUrl = blobCache.current.urlFor(imported.path, imported.bytes, imported.mediaType)
+          loadedDeps.current.set(imported.path, { bytes: imported.bytes, mime: imported.mediaType })
+          img.setAttribute('src', imgUrl)
+          img.setAttribute('data-booksmith-src', relativeHref)
+          if (!img.hasAttribute('alt')) {
+            img.setAttribute('alt', defaultAltForAssetPath(imported.path))
+          }
+          changedSync = true
+          continue
+        }
+
+        if (/^blob:/i.test(rawSrc)) {
+          img.setAttribute('data-booksmith-importing', 'true')
+          void fetch(rawSrc)
+            .then((response) => response.blob())
+            .then(async (blob) => {
+              if (!blob.type.startsWith('image/')) return
+              const bytes = new Uint8Array(await blob.arrayBuffer())
+              if (bytes.byteLength === 0) return
+              if (loadedPath.current !== chapterPath || frame.current?.contentDocument !== doc || !doc.body?.contains(img)) {
+                return
+              }
+              const imported = onImportImageBytesRef.current?.({
+                bytes,
+                name: 'pasted-image',
+                mediaType: blob.type,
+                fallbackStem: 'pasted-image',
+              })
+              if (!imported) return
+              const relativeHref = relativePath(dirname(chapterPath), imported.path)
+              const imgUrl = blobCache.current.urlFor(imported.path, imported.bytes, imported.mediaType)
+              loadedDeps.current.set(imported.path, { bytes: imported.bytes, mime: imported.mediaType })
+              img.setAttribute('src', imgUrl)
+              img.setAttribute('data-booksmith-src', relativeHref)
+              if (!img.hasAttribute('alt')) {
+                img.setAttribute('alt', defaultAltForAssetPath(imported.path))
+              }
+              img.removeAttribute('data-booksmith-importing')
+              commitDomMutation(doc)
+            })
+            .catch(() => {
+              // Ignore unreachable or revoked external blob URLs.
+            })
+            .finally(() => {
+              img.removeAttribute('data-booksmith-importing')
+            })
+        }
+      }
+
+      return changedSync
+    },
+    [commitDomMutation],
+  )
+
+  const importAndInsertFiles = useCallback(
+    async (
+      doc: Document,
+      chapterPath: string,
+      files: File[],
+      initialRange: Range | null,
+      preferredAlt = '',
+    ) => {
+      const importer = onImportImageRef.current
+      if (!importer || files.length === 0) return
+
+      const importedList: ImportedImageAsset[] = []
+      for (const file of files) {
+        const imported = await importer(file, { fallbackStem: 'pasted-image' })
+        if (imported) importedList.push(imported)
+      }
+      if (importedList.length === 0) return
+      if (loadedPath.current !== chapterPath || frame.current?.contentDocument !== doc || !doc.body) return
+
+      let range: Range | null =
+        initialRange && doc.body.contains(initialRange.startContainer) ? initialRange.cloneRange() : null
+      if (!range) {
+        const sel = restoreRange(doc)
+        if (!sel || sel.rangeCount === 0) return
+        range = sel.getRangeAt(0).cloneRange()
+      }
+
+      const island = findIslandAncestor(range.startContainer, doc.body)
+      if (island) {
+        range.setStartBefore(island)
+        range.collapse(true)
+      }
+
+      const base = dirname(chapterPath)
+      let activeRange = range
+      for (let index = 0; index < importedList.length; index += 1) {
+        const imported = importedList[index]!
+        const relativeHref = relativePath(base, imported.path)
+        const imgUrl = blobCache.current.urlFor(imported.path, imported.bytes, imported.mediaType)
+        loadedDeps.current.set(imported.path, { bytes: imported.bytes, mime: imported.mediaType })
+        const altText = (index === 0 && preferredAlt ? preferredAlt : '') || defaultAltForAssetPath(imported.path)
+        const inserted = insertImageAtRange(doc, activeRange, imgUrl, relativeHref, altText)
+        const nextRange = doc.createRange()
+        nextRange.setStartAfter(inserted)
+        nextRange.collapse(true)
+        activeRange = nextRange
+      }
+
+      commitDomMutation(doc)
+    },
+    [commitDomMutation, restoreRange],
+  )
+
   const attachFrameListeners = useCallback(
     (doc: Document) => {
       if (attachedDoc.current === doc || !doc.body) return
       frameListenersCleanup.current?.()
 
       const onInput = () => {
+        if (hydrateEmbeddedImages(doc, latest.current.path)) {
+          commitDomMutation(doc)
+          return
+        }
         hasPendingEdit.current = true
         scheduleUndoSnapshot()
         scheduleSync()
         refreshToolbar()
+      }
+
+      const onPaste = (event: ClipboardEvent) => {
+        const chapterPath = latest.current.path
+        const files = extractImageFilesFromDataTransfer(event.clipboardData)
+        const html = event.clipboardData?.getData('text/html') ?? ''
+        if (files.length > 0 && onImportImageRef.current && shouldInterceptHtmlPasteWithFiles(html)) {
+          event.preventDefault()
+          const sel = doc.defaultView?.getSelection()
+          const capturedRange =
+            sel && sel.rangeCount > 0 && doc.body?.contains(sel.getRangeAt(0).startContainer)
+              ? sel.getRangeAt(0).cloneRange()
+              : (savedRange.current?.cloneRange() ?? null)
+          const htmlAlt = files.length === 1 ? extractSingleImageAltFromHtml(html) : ''
+          void importAndInsertFiles(doc, chapterPath, files, capturedRange, htmlAlt)
+          return
+        }
+
+        // Mixed rich-HTML paste: let the browser insert prose + images, then convert any embedded
+        // `data:image/...` or `blob:` `<img>` into a real book resource before serialization.
+        queueMicrotask(() => {
+          if (loadedPath.current !== chapterPath || frame.current?.contentDocument !== doc) return
+          if (hydrateEmbeddedImages(doc, chapterPath)) {
+            commitDomMutation(doc)
+          }
+        })
+      }
+
+      const onDragOver = (event: DragEvent) => {
+        if (!onImportImageRef.current) return
+        if (event.dataTransfer?.types.includes('Files')) {
+          event.preventDefault()
+        }
+      }
+
+      const onDrop = (event: DragEvent) => {
+        if (!onImportImageRef.current) return
+        const files = extractImageFilesFromDataTransfer(event.dataTransfer)
+        if (files.length === 0) return
+        event.preventDefault()
+        const dropRange = resolveDropRange(doc, event.clientX, event.clientY) ?? (savedRange.current?.cloneRange() ?? null)
+        void importAndInsertFiles(doc, latest.current.path, files, dropRange)
       }
 
       const onSelectionChange = () => {
@@ -626,18 +847,24 @@ export function WysiwygPane({
       }
 
       doc.body.addEventListener('input', onInput)
+      doc.body.addEventListener('paste', onPaste)
       doc.body.addEventListener('click', onClick)
       doc.body.addEventListener('keyup', onSelectionChange)
       doc.body.addEventListener('mouseup', onSelectionChange)
+      doc.addEventListener('dragover', onDragOver)
+      doc.addEventListener('drop', onDrop)
       doc.addEventListener('selectionchange', onSelectionChange)
       doc.addEventListener('keydown', onKeyDown)
       attachedDoc.current = doc
 
       frameListenersCleanup.current = () => {
         doc.body?.removeEventListener('input', onInput)
+        doc.body?.removeEventListener('paste', onPaste)
         doc.body?.removeEventListener('click', onClick)
         doc.body?.removeEventListener('keyup', onSelectionChange)
         doc.body?.removeEventListener('mouseup', onSelectionChange)
+        doc.removeEventListener('dragover', onDragOver)
+        doc.removeEventListener('drop', onDrop)
         doc.removeEventListener('selectionchange', onSelectionChange)
         doc.removeEventListener('keydown', onKeyDown)
         if (attachedDoc.current === doc) attachedDoc.current = null
@@ -650,6 +877,8 @@ export function WysiwygPane({
       emitNow,
       handleInsertSplitMarker,
       handleSplitAtCursor,
+      hydrateEmbeddedImages,
+      importAndInsertFiles,
       redo,
       refreshToolbar,
       scheduleSync,
@@ -682,7 +911,7 @@ export function WysiwygPane({
         const base = dirname(nextPath)
         for (const img of Array.from(doc.body.querySelectorAll('img[data-booksmith-src]'))) {
           const rawSrc = img.getAttribute('data-booksmith-src')
-          if (!rawSrc) continue
+          if (!rawSrc || /^(data:|https?:|blob:)/i.test(rawSrc.trim())) continue
           const targetPath = resolvePath(base, rawSrc)
           const resolved = nextResolveAsset?.(targetPath)
           let url: string | null = null

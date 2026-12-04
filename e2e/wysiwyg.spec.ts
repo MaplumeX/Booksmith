@@ -256,3 +256,116 @@ test('adapts hardcoded quote colors in WYSIWYG dark mode without polluting XHTML
     await expect(page.getByText(/没有匹配/)).toBeVisible({ timeout: 15_000 })
   }
 })
+
+const PNG_1X1_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+test('auto-imports pasted clipboard image in WYSIWYG into book images and persists across reload', async ({
+  page,
+}) => {
+  await openChapter(page, 'ch003.xhtml')
+  await page.getByRole('button', { name: '可视化', exact: true }).click()
+
+  const frame = page.frameLocator('.wysiwyg-frame')
+  const firstPara = frame.locator('p').first()
+  await expect(firstPara).toBeVisible()
+  await firstPara.click()
+
+  // Simulate pasting a screenshot PNG from the clipboard inside the WYSIWYG iframe.
+  await frame.locator('body').evaluate((body, b64) => {
+    const bin = atob(b64)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+    const dt = new DataTransfer()
+    dt.items.add(new File([bytes], 'screenshot.png', { type: 'image/png' }))
+    body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+  }, PNG_1X1_BASE64)
+
+  // The pasted image immediately appears in the book's IMAGES file tree and renders in WYSIWYG + Preview.
+  await expect(page.getByRole('button', { name: 'screenshot.png', exact: true })).toBeVisible()
+  const pastedImg = frame.locator('img[data-booksmith-src="../media/screenshot.png"]')
+  await expect(pastedImg).toBeVisible()
+  await expect
+    .poll(() =>
+      pastedImg.evaluate((el) => {
+        const img = el as HTMLImageElement
+        return img.complete && img.naturalWidth > 0 && !img.hasAttribute('data-missing')
+      }),
+    )
+    .toBe(true)
+
+  // Save and reload: image stays in the book's IMAGES tree and renders cleanly in preview without data/blob URIs.
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.locator('.appbar-meta')).toHaveText('v2')
+  await expect(page.locator('.statusbar')).toContainText('未修改')
+
+  await page.reload()
+  await expect(page.getByLabel('书籍文件')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'screenshot.png', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'ch003.xhtml', exact: true }).click()
+  await expect(page.locator('.cm-content')).toContainText('../media/screenshot.png')
+  await expect(page.locator('.cm-content')).not.toContainText('data:image/')
+  await expect(page.locator('.cm-content')).not.toContainText('blob:')
+
+  const previewImg = page.frameLocator('.preview-frame').locator('img[alt="screenshot"]')
+  await expect(previewImg).toBeVisible()
+  await expect
+    .poll(() =>
+      previewImg.evaluate((el) => {
+        const img = el as HTMLImageElement
+        return img.complete && img.naturalWidth > 0 && !img.hasAttribute('data-missing')
+      }),
+    )
+    .toBe(true)
+})
+
+test('auto-imports embedded data:image URI pasted inside rich HTML in WYSIWYG', async ({ page }) => {
+  await openChapter(page, 'ch003.xhtml')
+  await page.getByRole('button', { name: '可视化', exact: true }).click()
+
+  const frame = page.frameLocator('.wysiwyg-frame')
+  const firstPara = frame.locator('p').first()
+  await expect(firstPara).toBeVisible()
+  await firstPara.click()
+
+  // Simulate browser inserting rich HTML containing an inline data:image PNG.
+  await frame.locator('p').first().evaluate((p, b64) => {
+    const img = p.ownerDocument.createElement('img')
+    img.setAttribute('src', `data:image/png;base64,${b64}`)
+    img.setAttribute('alt', '内联插图')
+    p.appendChild(img)
+    p.ownerDocument.body.dispatchEvent(new InputEvent('input', { bubbles: true }))
+  }, PNG_1X1_BASE64)
+
+  await expect(page.getByRole('button', { name: 'pasted-image.png', exact: true })).toBeVisible()
+  const hydrated = frame.locator('img[data-booksmith-src="../media/pasted-image.png"]')
+  await expect(hydrated).toBeVisible()
+
+  await page.getByRole('button', { name: '代码', exact: true }).click()
+  await expect(page.locator('.cm-content')).toContainText('src="../media/pasted-image.png"')
+  await expect(page.locator('.cm-content')).toContainText('alt="内联插图"')
+  await expect(page.locator('.cm-content')).not.toContainText('data:image/')
+})
+
+test('auto-imports pasted clipboard image in Code mode and inserts relative img tag', async ({ page }) => {
+  await openChapter(page, 'ch003.xhtml')
+  await page.locator('.cm-content').click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.press('ArrowUp')
+
+  await page.locator('.cm-content').evaluate((el, b64) => {
+    const bin = atob(b64)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+    const dt = new DataTransfer()
+    dt.items.add(new File([bytes], 'code-paste.png', { type: 'image/png' }))
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+  }, PNG_1X1_BASE64)
+
+  await expect(page.getByRole('button', { name: 'code-paste.png', exact: true })).toBeVisible()
+  await expect(page.locator('.cm-content')).toContainText('<img src="../media/code-paste.png" alt="code-paste" />')
+
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.locator('.appbar-meta')).toHaveText('v2')
+  await expect(page.locator('.statusbar')).toContainText('未修改')
+})
