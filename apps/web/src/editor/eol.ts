@@ -45,3 +45,24 @@ export function mapLfOffsetToSource(lfOffset: number, sourceText: string): numbe
   }
   return srcPos
 }
+
+/** Maps a character offset in `sourceText` (LF or CRLF) into the LF-normalized CodeMirror document. */
+export function mapSourceOffsetToLf(sourceOffset: number, sourceText: string): number {
+  const clamped = Math.max(0, Math.min(sourceOffset, sourceText.length))
+  let lfPos = 0
+  let srcPos = 0
+  while (srcPos < clamped) {
+    if (sourceText[srcPos] === '\r' && sourceText[srcPos + 1] === '\n') {
+      srcPos += 2
+      // A target landing between `\r` and `\n` belongs to the same single LF line break.
+      if (srcPos > clamped) {
+        lfPos += 1
+        break
+      }
+    } else {
+      srcPos += 1
+    }
+    lfPos += 1
+  }
+  return lfPos
+}

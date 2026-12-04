@@ -1,14 +1,14 @@
 import { dirname, resolvePath, SPLIT_MARKER_HTML, splitFragment } from '@booksmith/core'
 import { isolateHistory } from '@codemirror/commands'
 import { htmlLanguage } from '@codemirror/lang-html'
-import { Annotation, Compartment, EditorState, Prec } from '@codemirror/state'
-import { EditorView, keymap } from '@codemirror/view'
+import { Annotation, Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state'
+import { Decoration, type DecorationSet, EditorView, keymap } from '@codemirror/view'
 import { search, searchKeymap } from '@codemirror/search'
 import { basicSetup } from 'codemirror'
 import { useCallback, useEffect, useRef } from 'react'
 import { insertImageTag, type CodeEditResult } from '../editor/codeActions'
 import { createEpubCompletionSource, type EpubCompletionData } from '../editor/epubCompletion'
-import { mapLfOffsetToSource, normalizeEol, restoreEol } from '../editor/eol'
+import { mapLfOffsetToSource, mapSourceOffsetToLf, normalizeEol, restoreEol } from '../editor/eol'
 import { languageFor } from '../editor/languages'
 import {
   extractImageFilesFromDataTransfer,
@@ -20,11 +20,45 @@ import { editorTheme } from '../editor/theme'
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu'
 
 const externalSyncAnnotation = Annotation.define<boolean>()
+const SYNC_FLASH_MS = 1200
+
+const setSyncFlashEffect = StateEffect.define<{ pos: number; alt: boolean } | null>()
+
+const syncFlashField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none
+  },
+  update(value, tr) {
+    let next = value.map(tr.changes)
+    let touched = false
+    for (const effect of tr.effects) {
+      if (effect.is(setSyncFlashEffect)) {
+        touched = true
+        if (effect.value === null) {
+          next = Decoration.none
+        } else {
+          const pos = Math.max(0, Math.min(effect.value.pos, tr.state.doc.length))
+          const line = tr.state.doc.lineAt(pos)
+          const className = effect.value.alt ? 'cm-sync-flash cm-sync-flash-alt' : 'cm-sync-flash'
+          next = Decoration.set([Decoration.line({ class: className }).range(line.from)])
+        }
+      }
+    }
+    if (!touched && (tr.docChanged || tr.selection)) {
+      return Decoration.none
+    }
+    return next
+  },
+  provide: (field) => EditorView.decorations.from(field),
+})
 
 export interface RevealTarget {
   line: number
   column: number
   key: number
+  sourceOffset?: number
+  center?: boolean
+  flash?: boolean
 }
 
 export interface NavigateTarget {
@@ -47,6 +81,7 @@ interface CodePaneProps {
   onChange: (value: string) => void
   reveal?: RevealTarget | null
   onNavigate?: (target: NavigateTarget) => void
+  onClickOffset?: (sourceOffset: number) => void
   onSelectionChange?: (selection: string, range?: { startLine: number; endLine: number } | null) => void
   onSplitAtCursor?: (offset: number) => void
   onInsertSplitMarker?: () => void
@@ -95,6 +130,7 @@ export function CodePane({
   onChange,
   reveal,
   onNavigate,
+  onClickOffset,
   onSelectionChange,
   onSplitAtCursor,
   onInsertSplitMarker,
@@ -123,7 +159,10 @@ export function CodePane({
   const lastResetVersion = useRef(resetVersion)
   const onChangeRef = useRef(onChange)
   const onNavigateRef = useRef(onNavigate)
+  const onClickOffsetRef = useRef(onClickOffset)
   const onSelectionRef = useRef(onSelectionChange)
+  const syncFlashTimer = useRef<number | null>(null)
+  const pointerDownRef = useRef<{ x: number; y: number; path: string } | null>(null)
   const onSplitAtCursorRef = useRef(onSplitAtCursor)
   const onInsertSplitMarkerRef = useRef(onInsertSplitMarker)
   const onFormatDocumentRef = useRef(onFormatDocument)
@@ -133,6 +172,7 @@ export function CodePane({
   const latest = useRef({ path, content })
   onChangeRef.current = onChange
   onNavigateRef.current = onNavigate
+  onClickOffsetRef.current = onClickOffset
   onSelectionRef.current = onSelectionChange
   onSplitAtCursorRef.current = onSplitAtCursor
   onInsertSplitMarkerRef.current = onInsertSplitMarker
@@ -231,6 +271,7 @@ export function CodePane({
             autocomplete: createEpubCompletionSource(() => completionDataRef.current),
           }),
           editorTheme,
+          syncFlashField,
           wrapCompartment.current.of(wordWrapRef.current ? EditorView.lineWrapping : []),
           search({ top: true }),
           keymap.of(searchKeymap),
@@ -304,12 +345,57 @@ export function CodePane({
           }),
           EditorView.domEventHandlers({
             mousedown(event, editor) {
-              if (!event.altKey) return false
-              const target = navigateTarget(editor, event, forPath)
-              if (!target) return false
-              event.preventDefault()
-              onNavigateRef.current?.(target)
-              return true
+              if (event.altKey) {
+                pointerDownRef.current = null
+                const target = navigateTarget(editor, event, forPath)
+                if (!target) return false
+                event.preventDefault()
+                onNavigateRef.current?.(target)
+                return true
+              }
+              if (
+                event.button === 0 &&
+                !event.ctrlKey &&
+                !event.metaKey &&
+                !event.shiftKey &&
+                event.target instanceof Node &&
+                editor.contentDOM.contains(event.target)
+              ) {
+                pointerDownRef.current = { x: event.clientX, y: event.clientY, path: forPath }
+              } else {
+                pointerDownRef.current = null
+              }
+              return false
+            },
+            mouseup(event, editor) {
+              const down = pointerDownRef.current
+              pointerDownRef.current = null
+              if (!down || down.path !== forPath) return false
+              if (
+                event.button !== 0 ||
+                event.altKey ||
+                event.ctrlKey ||
+                event.metaKey ||
+                event.shiftKey ||
+                event.detail > 1
+              ) {
+                return false
+              }
+              const handler = onClickOffsetRef.current
+              if (!handler) return false
+              if (!(event.target instanceof Node) || !editor.contentDOM.contains(event.target)) return false
+              if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) return false
+              // Emit only on real collapsed single clicks so typing, keyboard moves, drag selections,
+              // and programmatic reveals never hijack preview scroll or loop back.
+              // See ADR 2026-12-04-code-preview-bidirectional-sync.
+              const { from, to } = editor.state.selection.main
+              if (from !== to) return false
+              const clickedPos = editor.posAtCoords({ x: event.clientX, y: event.clientY })
+              if (clickedPos === null) return false
+              const seed = seedTexts.current.get(forPath) ?? latest.current.content
+              const sourceText = restoreEol(editor.state.doc.toString(), seed)
+              handler(mapLfOffsetToSource(from, sourceText))
+              return false
             },
             paste(event, editor) {
               const handler = onImportImagesRef.current
@@ -398,6 +484,10 @@ export function CodePane({
     states.current.set(latest.current.path, initial)
     shownPath.current = latest.current.path
     return () => {
+      if (syncFlashTimer.current !== null) {
+        window.clearTimeout(syncFlashTimer.current)
+        syncFlashTimer.current = null
+      }
       instance.destroy()
       view.current = null
     }
@@ -484,13 +574,43 @@ export function CodePane({
     const instance = view.current
     if (!instance || !reveal || !visible) return
     const doc = instance.state.doc
-    const line = doc.line(Math.min(Math.max(reveal.line, 1), doc.lines))
-    const position = Math.min(line.from + Math.max(reveal.column - 1, 0), line.to)
+    let position: number
+    if (typeof reveal.sourceOffset === 'number') {
+      const currentPath = shownPath.current ?? latest.current.path
+      const seed = seedTexts.current.get(currentPath) ?? latest.current.content
+      const sourceText = restoreEol(doc.toString(), seed)
+      position = Math.min(Math.max(mapSourceOffsetToLf(reveal.sourceOffset, sourceText), 0), doc.length)
+    } else {
+      const line = doc.line(Math.min(Math.max(reveal.line, 1), doc.lines))
+      position = Math.min(line.from + Math.max(reveal.column - 1, 0), line.to)
+    }
+
+    if (syncFlashTimer.current !== null) {
+      window.clearTimeout(syncFlashTimer.current)
+      syncFlashTimer.current = null
+    }
+
+    const effects: StateEffect<unknown>[] = [
+      EditorView.scrollIntoView(position, { y: reveal.center ? 'center' : 'nearest' }),
+    ]
+    if (reveal.flash) {
+      effects.push(setSyncFlashEffect.of({ pos: position, alt: reveal.key % 2 === 1 }))
+    }
+
     instance.dispatch({
       selection: { anchor: position },
-      scrollIntoView: true,
+      effects,
     })
     instance.focus()
+
+    if (reveal.flash) {
+      const targetPath = shownPath.current ?? latest.current.path
+      syncFlashTimer.current = window.setTimeout(() => {
+        syncFlashTimer.current = null
+        if (view.current !== instance || shownPath.current !== targetPath) return
+        instance.dispatch({ effects: setSyncFlashEffect.of(null) })
+      }, SYNC_FLASH_MS)
+    }
   }, [reveal?.key, visible])
 
   const pane = <div className="code-pane" ref={host} data-path={path} hidden={!visible} />

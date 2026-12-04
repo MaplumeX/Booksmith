@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { applyEol, detectEol, normalizeEol, restoreEol } from './eol'
+import {
+  applyEol,
+  detectEol,
+  mapLfOffsetToSource,
+  mapSourceOffsetToLf,
+  normalizeEol,
+  restoreEol,
+} from './eol'
 
 describe('eol', () => {
   it('normalizes CRLF and lone CR to LF', () => {
@@ -35,5 +42,25 @@ describe('eol', () => {
 
     const lfSeed = 'a\nb\n'
     expect(restoreEol('a\nc\n', lfSeed)).toBe('a\nc\n')
+  })
+
+  it('maps offsets symmetrically between LF CodeMirror text and CRLF source text', () => {
+    const crlf = 'line1\r\nline2\r\nline3'
+    const lf = normalizeEol(crlf)
+
+    // Start of line3: LF offset 12 ("line1\nline2\n"), CRLF offset 14 ("line1\r\nline2\r\n")
+    expect(lf.slice(12)).toBe('line3')
+    expect(crlf.slice(14)).toBe('line3')
+    expect(mapLfOffsetToSource(12, crlf)).toBe(14)
+    expect(mapSourceOffsetToLf(14, crlf)).toBe(12)
+
+    // Mid-line3 character
+    expect(mapSourceOffsetToLf(17, crlf)).toBe(15)
+    expect(mapLfOffsetToSource(15, crlf)).toBe(17)
+
+    // Clamping & LF identity
+    expect(mapSourceOffsetToLf(-5, crlf)).toBe(0)
+    expect(mapSourceOffsetToLf(999, crlf)).toBe(lf.length)
+    expect(mapSourceOffsetToLf(7, lf)).toBe(7)
   })
 })

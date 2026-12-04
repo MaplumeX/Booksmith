@@ -199,3 +199,127 @@ test('applies reader baseline styles and adapts hardcoded grey quotes in dark mo
   expect(restoredLight.color).toBe('rgb(85, 85, 85)')
   expect(restoredLight.bg).toBe('rgb(245, 245, 245)')
 })
+
+test('bidirectional click-to-jump syncs code and preview without reloading iframe or breaking drag selection', async ({
+  page,
+}) => {
+  await openChapter(page, 'ch010.xhtml')
+  const frame = page.frameLocator('.preview-frame')
+  await expect(frame.locator('body')).toContainText('第')
+
+  await page.evaluate(() => {
+    const iframe = document.querySelector<HTMLIFrameElement>('.preview-frame')!
+    ;(iframe.contentWindow as unknown as Record<string, unknown>).__syncSessionId = 'sync-stable'
+  })
+
+  // 1. Preview -> Code: scroll preview to a deep paragraph and click it.
+  const targetParagraph = frame.locator('p').nth(35)
+  await targetParagraph.scrollIntoViewIfNeeded()
+  const targetText = ((await targetParagraph.textContent()) ?? '').trim()
+  expect(targetText.length).toBeGreaterThan(4)
+  const sampleSnippet = targetText.slice(0, Math.min(8, targetText.length))
+
+  await targetParagraph.click()
+
+  // CodePane scrolls down, focuses, places cursor on the matching line, and briefly flashes `.cm-sync-flash`.
+  await expect(page.locator('.cm-line.cm-sync-flash')).toBeVisible()
+  const afterPreviewClick = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>('.cm-scroller')!
+    const activeLine = document.querySelector<HTMLElement>('.cm-activeLine')
+    return {
+      scrollTop: scroller.scrollTop,
+      activeText: activeLine?.textContent ?? '',
+      focused: document.activeElement?.closest('.code-pane') !== null,
+    }
+  })
+  expect(afterPreviewClick.scrollTop).toBeGreaterThan(100)
+  expect(afterPreviewClick.focused).toBe(true)
+  expect(afterPreviewClick.activeText).toContain(sampleSnippet.slice(0, 4))
+
+  // 2. Preview drag-selection should NOT jump code to another paragraph.
+  const codeScrollBeforeDrag = afterPreviewClick.scrollTop
+  const firstHeading = frame.locator('h1, h2').first()
+  await firstHeading.scrollIntoViewIfNeeded()
+  await firstHeading.evaluate((el) => {
+    const doc = el.ownerDocument
+    const range = doc.createRange()
+    range.selectNodeContents(el)
+    const sel = doc.defaultView?.getSelection()
+    sel?.removeAllRanges()
+    sel?.addRange(range)
+    doc.dispatchEvent(new Event('selectionchange'))
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+  })
+
+  const codeScrollAfterDrag = await page.evaluate(() => document.querySelector<HTMLElement>('.cm-scroller')!.scrollTop)
+  expect(Math.abs(codeScrollAfterDrag - codeScrollBeforeDrag)).toBeLessThan(10)
+
+  // 3. Code -> Preview: click near the start of the active `<p>` line in CodeMirror; preview scrolls back down and flashes.
+  const activeLineLocator = page.locator('.cm-activeLine').first()
+  await activeLineLocator.click({ position: { x: 16, y: 10 } })
+
+  await expect(frame.locator('[data-booksmith-sync-flash="true"]')).toBeVisible()
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const iframe = document.querySelector<HTMLIFrameElement>('.preview-frame')!
+        return iframe.contentWindow!.scrollY
+      }),
+    )
+    .toBeGreaterThan(100)
+
+  const afterCodeClick = await page.evaluate(() => {
+    const iframe = document.querySelector<HTMLIFrameElement>('.preview-frame')!
+    const win = iframe.contentWindow as unknown as Record<string, unknown> & Window
+    const doc = iframe.contentDocument!
+    const flashed = doc.querySelector('[data-booksmith-sync-flash="true"]')
+    return {
+      sameWindow: win.__syncSessionId === 'sync-stable',
+      flashedText: flashed?.closest('p')?.textContent?.trim() ?? flashed?.textContent?.trim() ?? '',
+    }
+  })
+  expect(afterCodeClick.sameWindow).toBe(true)
+  expect(afterCodeClick.flashedText).toContain(sampleSnippet.slice(0, 4))
+
+  // 4. Clicking a MathML formula in preview jumps code to the MathML block.
+  const mathEl = frame.locator('math').first()
+  await mathEl.scrollIntoViewIfNeeded()
+  await mathEl.click()
+  await expect(page.locator('.cm-line.cm-sync-flash')).toBeVisible()
+  const mathLineText = await page.locator('.cm-activeLine').first().textContent()
+  expect(mathLineText ?? '').toMatch(/<math|<m[a-z]+/i)
+})
+
+test('preview link plain click jumps to source while Alt+Click follows in-book link, and immediate post-edit click flushes preview', async ({
+  page,
+}) => {
+  await openChapter(page, 'ch003.xhtml')
+  const frame = page.frameLocator('.preview-frame')
+  await expect(frame.locator('body')).toContainText('序言')
+
+  // Append a link and a trailing paragraph in code mode.
+  await page.locator('.cm-content').click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.insertText(
+    '\n<p id="sync-link-p"><a href="ch004.xhtml">跨章链接测试</a></p>\n<p id="sync-instant-p">防抖内即时定位段落</p>\n',
+  )
+
+  // Immediately click on the newly inserted paragraph line BEFORE the 180ms debounce fires.
+  const instantLine = page.locator('.cm-line', { hasText: '防抖内即时定位段落' }).first()
+  await instantLine.click()
+  await expect(frame.locator('#sync-instant-p[data-booksmith-sync-flash="true"]')).toBeVisible()
+
+  // Move code cursor away to line 1, then plain-click the <a> link in preview: stays on ch003 and jumps to <a>.
+  await page.locator('.cm-content').click()
+  await page.keyboard.press('Control+Home')
+  await frame.locator('#sync-link-p a').click()
+
+  await expect(page.locator('.tab.on')).toContainText('ch003.xhtml')
+  await expect(page.locator('.cm-activeLine').first()).toContainText('ch004.xhtml')
+
+  // Alt+Click the <a> link in preview: follows the in-book link to ch004.xhtml.
+  await frame.locator('#sync-link-p a').click({ modifiers: ['Alt'] })
+  await expect(page.locator('.tab.on')).toContainText('ch004.xhtml')
+})

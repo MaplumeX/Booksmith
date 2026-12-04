@@ -144,6 +144,7 @@ interface ReaderThemePalette {
   textSecondary: string
   muted: string
   link: string
+  accentSubtle: string
   border: string
   borderStrong: string
   markBg: string
@@ -159,6 +160,7 @@ function getReaderPalette(theme: 'light' | 'dark'): ReaderThemePalette {
       textSecondary: '#b4b5c7',
       muted: '#9e9fb3',
       link: '#9c97f4',
+      accentSubtle: '#1e1b4b',
       border: '#2c2e3d',
       borderStrong: '#464655',
       markBg: '#3a2c14',
@@ -172,6 +174,7 @@ function getReaderPalette(theme: 'light' | 'dark'): ReaderThemePalette {
     textSecondary: '#464655',
     muted: '#5a5a6b',
     link: '#4338ca',
+    accentSubtle: '#edecfe',
     border: '#e2e2ea',
     borderStrong: '#afb0bd',
     markBg: '#fdf1dc',
@@ -490,6 +493,32 @@ html,
 body {
   background-color: ${p.bg};
   color: ${p.text};
+}
+/* Transient code->preview sync highlight; background omits 100% keyframe so elements with
+ * their own background (blockquote, pre, th) fade cleanly back to their underlying fill.
+ * See ADR 2026-12-04-code-preview-bidirectional-sync. */
+@keyframes booksmith-sync-flash {
+  0%, 30% {
+    background-color: ${p.accentSubtle};
+    outline: 2px solid ${p.link};
+    outline-offset: 2px;
+  }
+  100% {
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+  }
+}
+[data-booksmith-sync-flash="true"] {
+  border-radius: 3px;
+  animation: booksmith-sync-flash 1.2s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-booksmith-sync-flash="true"] {
+    animation: none;
+    background-color: ${p.accentSubtle};
+    outline: 2px solid ${p.link};
+    outline-offset: 2px;
+  }
 }
 ${buildSharedOverlayCss(p)}`
 }
