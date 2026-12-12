@@ -76,6 +76,22 @@ const GROUP_LABELS: Record<FileGroup, string> = {
   Other: 'OTHER',
 }
 
+const naturalCollator = new Intl.Collator('en', { numeric: true })
+const lexicalCollator = new Intl.Collator('en')
+
+/** Natural filename comparator (e.g. `1.jpg`, `2.jpg`, `10.jpg`, `100.jpg`) with deterministic tie-breakers. */
+export function compareFileNames(a: string, b: string): number {
+  const nameA = basename(a)
+  const nameB = basename(b)
+  const byNaturalName = naturalCollator.compare(nameA, nameB)
+  if (byNaturalName !== 0) return byNaturalName
+  const byLexicalName = lexicalCollator.compare(nameA, nameB)
+  if (byLexicalName !== 0) return byLexicalName
+  const byNaturalPath = naturalCollator.compare(a, b)
+  if (byNaturalPath !== 0) return byNaturalPath
+  return lexicalCollator.compare(a, b)
+}
+
 export function groupFiles(pkg: EpubPackage, archive: EpubArchive): LoadedBook['groups'] {
   const mediaTypes = new Map(pkg.manifest.map((item) => [item.path, item.mediaType]))
   const spineOrder = new Map<string, number>()
@@ -97,7 +113,7 @@ export function groupFiles(pkg: EpubPackage, archive: EpubArchive): LoadedBook['
     const ai = spineOrder.get(a) ?? Number.MAX_SAFE_INTEGER
     const bi = spineOrder.get(b) ?? Number.MAX_SAFE_INTEGER
     if (ai !== bi) return ai - bi
-    return basename(a).localeCompare(basename(b), 'en')
+    return compareFileNames(a, b)
   }
 
   buckets.Text.sort(bySpineThenName)
