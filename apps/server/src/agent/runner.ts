@@ -241,7 +241,17 @@ export function normalizeToolCallId(raw: string, fallbackIndex: number): string 
   return cleaned.length > 0 ? cleaned : `tc_${fallbackIndex}`
 }
 
-const TRUNCATABLE_ARRAY_KEYS = ['files', 'headings', 'matches', 'entries', 'references', 'anchors', 'issues'] as const
+const TRUNCATABLE_ARRAY_KEYS = [
+  'files',
+  'headings',
+  'subHeadings',
+  'childTocEntries',
+  'matches',
+  'entries',
+  'references',
+  'anchors',
+  'issues',
+] as const
 
 export function capToolResultForStorage(result: AgentToolResult): AgentToolResult {
   let serialized: string
@@ -734,6 +744,21 @@ function summarizeArgs(name: AgentToolName, args: Record<string, unknown>): stri
       const viewTag = args.view === 'text' ? '（纯文本）' : ''
       return `${String(args.path ?? '')}${range}${viewTag}`
     }
+    case 'read_section': {
+      const target = Array.isArray(args.tocPath)
+        ? `TOC [${args.tocPath.join('.')}]`
+        : typeof args.headingKey === 'string' && args.headingKey.trim()
+          ? args.headingKey.trim()
+          : `${String(args.path ?? '')}#${String(args.anchorId ?? '')}`
+      const viewTag = args.view === 'raw' ? '（源码）' : ''
+      const pageTag =
+        typeof args.blockOffset === 'number' && args.blockOffset > 0
+          ? ` [block ${args.blockOffset}+]`
+          : typeof args.charOffset === 'number' && args.charOffset > 0
+            ? ` [char ${args.charOffset}+]`
+            : ''
+      return `${target}${viewTag}${pageTag}`
+    }
     case 'search_book': {
       const modeTag = args.mode === 'text' ? '（纯文本）' : ''
       const pageTag = typeof args.offset === 'number' && args.offset > 0 ? ` #${args.offset}+` : ''
@@ -845,6 +870,16 @@ function summarizeResult(name: AgentToolName, ok: boolean, data: unknown, error?
       return record.view === 'text'
         ? `纯文本 L${record.startLine ?? 1}–${record.endLine ?? 0}（第 ${Number(record.startBlock ?? 0) + 1}–${Number(record.endBlock ?? 0) + 1} / ${record.totalBlocks ?? 0} 段）`
         : `第 ${record.startLine ?? 1}–${record.endLine ?? 0} / ${record.totalLines ?? 0} 行`
+    case 'read_section': {
+      const title = typeof record.title === 'string' && record.title ? `「${record.title.slice(0, 28)}」` : ''
+      const fileCount = Array.isArray(record.files) ? record.files.length : 1
+      const scopeLabel =
+        fileCount > 1
+          ? `${fileCount} 个文件`
+          : `L${record.startLine ?? 1}–${record.endLine ?? 0}`
+      const modeLabel = record.view === 'raw' ? '源码' : '纯文本'
+      return `${title}${modeLabel} ${scopeLabel}${record.truncated ? '（已截断）' : ''}`
+    }
     case 'search_book': {
       const total = typeof record.totalMatches === 'number' ? record.totalMatches : Number(record.count ?? 0)
       const files = typeof record.matchedFiles === 'number' ? `（${record.matchedFiles} 个文件）` : ''
@@ -1204,6 +1239,48 @@ function buildSdkTools(
       }),
       execute: async (input, options) => run('read_file', input, options?.toolCallId),
     }),
+    read_section: tool({
+      description:
+        '按书籍语义结构单独读取一个小节的内容（支持单行压缩 XHTML、伪标题与跨文件 TOC 章节）。三种入口任选其一：tocPath（取自 get_toc 的节点 path，自动读到下一个同级/上级目录项之前）、headingKey（取自 scan_headings 的 key，自动读到下一个同级/上级 h1–h6 之前）、或 path + anchorId（取自 list_anchors）。默认返回带 L行号 前缀的纯文本（view: "text"），需要编辑源码时传 view: "raw"；同时返回起止行号、涉及文件与子标题列表。',
+      inputSchema: z.object({
+        tocPath: z
+          .array(z.number().int().min(0))
+          .min(1)
+          .optional()
+          .describe('目录节点路径（取自 get_toc 的 path，如 [2, 1]），适合按目录章节/伪标题/跨文件章节读取'),
+        headingKey: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('正文标题键（取自 scan_headings 的 key，如 OEBPS/Text/ch01.xhtml#3），按 h1–h6 层级精准切片'),
+        path: z.string().min(1).optional().describe('配合 anchorId 使用时的 EPUB 文件路径'),
+        anchorId: z.string().min(1).optional().describe('配合 path 使用时的 #id 或 a[name] 锚点名'),
+        view: z
+          .enum(['text', 'raw'])
+          .optional()
+          .describe('text 返回带 L行号 前缀的正文纯文本（默认）；raw 返回带行号的原始 XHTML 片段'),
+        blockOffset: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe('仅 view: "text" 下用于按段落翻页（传入上次返回的 nextBlockOffset）'),
+        charOffset: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe('仅 view: "raw" 下用于超长小节的字符偏移翻页（传入上次返回的 nextCharOffset）'),
+        maxChars: z
+          .number()
+          .int()
+          .min(500)
+          .max(24_000)
+          .optional()
+          .describe('本次最大返回字符数，默认 24000'),
+      }),
+      execute: async (input, options) => run('read_section', input, options?.toolCallId),
+    }),
     search_book: tool({
       description:
         '按阅读顺序优先检索全书文本文件中的字符串或正则表达式，返回路径、行号、前后文预览、总命中数（totalMatches）与各文件命中分布（fileCounts），支持 offset 分页。传 mode: "text" 可在去标签正文上搜索跨行内标签词句并避免 HTML 属性噪音。无效正则会直接报错。',
@@ -1242,7 +1319,8 @@ function buildSdkTools(
       execute: async (_input, options) => run('get_toc', {}, options?.toolCallId),
     }),
     scan_headings: tool({
-      description: '按阅读顺序扫描 spine 各章（或指定章节）的 h1–h6 正文标题、所在行号与现有 id 锚点，支持 offset/limit 翻页，便于定位、拆章或核对目录。',
+      description:
+        '按阅读顺序扫描 spine 各章（或指定章节）的 h1–h6 正文标题、起止行号（line/endLine）、节内正文字数（charCount）与现有 id 锚点，支持 offset/limit 翻页，返回的 key 可直接传给 read_section 读取单节内容。',
       inputSchema: z.object({
         levels: z
           .array(z.number().int().min(1).max(6))

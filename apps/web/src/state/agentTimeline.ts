@@ -10,6 +10,7 @@ import type { AgentMessageDto, AgentTimelineItem, AgentToolCallDto } from '../ap
 export const AGENT_TOOL_LABELS: Record<AgentToolName, string> = {
   list_files: '列出书籍文件',
   read_file: '读取文件',
+  read_section: '读取章节小节',
   search_book: '检索全书',
   lint_book: '检查全书结构',
   get_metadata: '读取元数据',

@@ -206,6 +206,21 @@ export type {
   ScanHeadingsOptions,
   ScannedHeading,
 } from './tocGenerate'
+export {
+  computeHeadingSectionMetrics,
+  countVisibleXhtmlChars,
+  findAnchorSpan,
+  findBodySpan,
+  findHeadingSpans,
+  lastContentLineInSpan,
+  offsetToLine,
+  trimSectionEndBoundary,
+} from './sections'
+export type {
+  AnchorSourceSpan,
+  HeadingSectionMetric,
+  HeadingSourceSpan,
+} from './sections'
 export { readNavToc, writeNavToc } from './nav'
 export { readNcxToc, writeNcxToc } from './ncx'
 export type { SearchFile, SearchMatch, SearchOptions, SearchResult } from './search'

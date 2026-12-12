@@ -1060,6 +1060,7 @@ describe('agent providers & runner with local mock LLM servers', () => {
       'list_anchors',
       'list_files',
       'read_file',
+      'read_section',
       'scan_headings',
       'search_book',
     ])
