@@ -66,6 +66,16 @@ import {
   type TocPath,
 } from './toc'
 import {
+  computeHeadingSectionMetrics,
+  countVisibleXhtmlChars,
+  findAnchorSpan,
+  findBodySpan,
+  findHeadingSpans,
+  lastContentLineInSpan,
+  offsetToLine,
+  trimSectionEndBoundary,
+} from './sections'
+import {
   generateTocFromHeadings,
   listDocumentAnchors,
   refreshTocLabelsFromHeadings,
@@ -87,6 +97,7 @@ import type { XmlCodec } from './xml'
 export type AgentToolName =
   | 'list_files'
   | 'read_file'
+  | 'read_section'
   | 'search_book'
   | 'lint_book'
   | 'get_metadata'
@@ -120,6 +131,7 @@ export type AgentToolName =
 export const AGENT_READ_ONLY_TOOL_NAMES: readonly AgentToolName[] = [
   'list_files',
   'read_file',
+  'read_section',
   'search_book',
   'lint_book',
   'get_metadata',
@@ -532,9 +544,9 @@ interface ReadableBlock {
  * line number, heading level tags, compact math summaries, and resolved image paths for low-token
  * proofreading and cross-tag text search.
  */
-function extractReadableBlocks(xhtml: string, filePath?: string): ReadableBlock[] {
+function extractReadableBlocks(xhtml: string, filePath?: string, initialLine = 1): ReadableBlock[] {
   const blocks: ReadableBlock[] = []
-  let line = 1
+  let line = initialLine
   let i = 0
   let currentLine: number | null = null
   let currentParts: string[] = []
@@ -1310,6 +1322,8 @@ export class AgentWorkspace {
         return this.toolListFiles(args)
       case 'read_file':
         return this.toolReadFile(args)
+      case 'read_section':
+        return this.toolReadSection(args)
       case 'search_book':
         return this.toolSearchBook(args)
       case 'lint_book':
@@ -1674,6 +1688,565 @@ export class AgentWorkspace {
               }
             : {}),
         content: outLines.join('\n'),
+      },
+    }
+  }
+
+  private resolveSectionAnchorOffset(
+    xhtml: string,
+    fragment: string,
+  ): { offset: number; enclosingHeadingIndex?: number; anchorTag?: string; anchorId?: string } | null {
+    const anchor = findAnchorSpan(xhtml, fragment)
+    if (!anchor) return null
+    if (anchor.enclosingHeadingIndex !== undefined) {
+      const spans = findHeadingSpans(xhtml)
+      const enclosing = spans[anchor.enclosingHeadingIndex]
+      if (enclosing) {
+        return {
+          offset: enclosing.startOffset,
+          enclosingHeadingIndex: enclosing.index,
+          anchorTag: anchor.tag,
+          anchorId: anchor.id,
+        }
+      }
+    }
+    return { offset: anchor.startOffset, anchorTag: anchor.tag, anchorId: anchor.id }
+  }
+
+  private expandRawStartToIndent(xhtml: string, startOffset: number): number {
+    let cursor = startOffset
+    while (cursor > 0 && (xhtml[cursor - 1] === ' ' || xhtml[cursor - 1] === '\t')) {
+      cursor -= 1
+    }
+    return cursor === 0 || xhtml[cursor - 1] === '\n' ? cursor : startOffset
+  }
+
+  private toolReadSection(args: Record<string, unknown>): AgentToolResult {
+    const hasTocPath = args.tocPath !== undefined
+    const hasHeadingKey = typeof args.headingKey === 'string' && args.headingKey.trim().length > 0
+    const hasAnchorTarget =
+      (typeof args.path === 'string' && args.path.trim().length > 0) ||
+      (typeof args.anchorId === 'string' && args.anchorId.trim().length > 0)
+
+    const modeCount = Number(hasTocPath) + Number(hasHeadingKey) + Number(hasAnchorTarget)
+    if (modeCount === 0) {
+      return {
+        ok: false,
+        error: 'provide one of: tocPath (from get_toc), headingKey (from scan_headings), or path + anchorId',
+      }
+    }
+    if (modeCount > 1) {
+      return {
+        ok: false,
+        error: 'specify only one target selector: tocPath, headingKey, or path + anchorId',
+      }
+    }
+
+    const view: 'text' | 'raw' = args.view === 'raw' ? 'raw' : 'text'
+    const charBudget = Math.max(
+      500,
+      Math.min(MAX_READ_CHARS, Math.floor(Number(args.maxChars ?? MAX_READ_CHARS)) || MAX_READ_CHARS),
+    )
+
+    interface SectionSlice {
+      path: string
+      startOffset: number
+      endOffset: number
+      startLine: number
+      endLine: number
+      charCount: number
+    }
+
+    const makeSlice = (path: string, rawStart: number, rawEnd: number): SectionSlice => {
+      const xhtml = this.texts.get(path) ?? ''
+      const clampedStart = Math.max(0, Math.min(xhtml.length, rawStart))
+      const trimmedEnd = trimSectionEndBoundary(xhtml, clampedStart, rawEnd)
+      const startLine = offsetToLine(xhtml, clampedStart)
+      const endLine = lastContentLineInSpan(xhtml, clampedStart, trimmedEnd)
+      return {
+        path,
+        startOffset: clampedStart,
+        endOffset: trimmedEnd,
+        startLine,
+        endLine,
+        charCount: countVisibleXhtmlChars(xhtml.slice(clampedStart, trimmedEnd)),
+      }
+    }
+
+    let mode: 'toc' | 'heading' | 'anchor'
+    let title = ''
+    let level: number | undefined
+    let tocPathResult: number[] | undefined
+    let headingKeyResult: string | undefined
+    let anchorIdResult: string | undefined
+    let childTocEntries: Array<{ path: number[]; label: string; href: string }> | undefined
+    const slices: SectionSlice[] = []
+
+    if (hasTocPath) {
+      mode = 'toc'
+      const parsedPath = parseTocPath(args.tocPath)
+      if (!parsedPath || parsedPath.length === 0) {
+        return { ok: false, error: 'tocPath must be a non-empty array of non-negative integers (from get_toc)' }
+      }
+      const toc = this.readCurrentToc()
+      if (!toc) return { ok: false, error: 'book has neither nav.xhtml nor toc.ncx' }
+      const entry = getTocEntry(toc.entries, parsedPath)
+      if (!entry) return { ok: false, error: `toc entry not found at [${parsedPath.join(',')}]` }
+
+      tocPathResult = parsedPath
+      title = entry.label
+      level = parsedPath.length
+      if (entry.children.length > 0) {
+        childTocEntries = entry.children.slice(0, 100).map((child, idx) => ({
+          path: [...parsedPath, idx],
+          label: child.label,
+          href: child.href,
+        }))
+      }
+
+      const tocDir = dirname(toc.tocPath)
+      const flat: Array<{ path: number[]; entry: TocEntry }> = []
+      const flatten = (nodes: readonly TocEntry[], prefix: number[] = []) => {
+        for (let i = 0; i < nodes.length; i += 1) {
+          const node = nodes[i]!
+          const curPath = [...prefix, i]
+          flat.push({ path: curPath, entry: node })
+          flatten(node.children, curPath)
+        }
+      }
+      flatten(toc.entries)
+
+      const pathEquals = (a: number[], b: number[]) =>
+        a.length === b.length && a.every((v, idx) => v === b[idx])
+      const isDescendant = (ancestor: number[], candidate: number[]) =>
+        candidate.length > ancestor.length && ancestor.every((v, idx) => candidate[idx] === v)
+
+      const targetIdx = flat.findIndex((item) => pathEquals(item.path, parsedPath))
+      let subtreeEndIdx = targetIdx
+      while (subtreeEndIdx + 1 < flat.length && isDescendant(parsedPath, flat[subtreeEndIdx + 1]!.path)) {
+        subtreeEndIdx += 1
+      }
+
+      const resolveHref = (
+        href: string,
+        strictFragment: boolean,
+      ): { path: string; fragment: string; offset: number; anchorId?: string } | { error: string } | null => {
+        const trimmed = href.trim()
+        if (!trimmed) return null
+        const { path: relPath, fragment } = splitFragment(trimmed)
+        if (!relPath) return null
+        let resolved: string
+        try {
+          resolved = resolvePath(tocDir, relPath)
+        } catch {
+          return strictFragment ? { error: `invalid toc href: ${trimmed}` } : null
+        }
+        const xhtml = this.texts.get(resolved)
+        if (xhtml === undefined) {
+          return strictFragment ? { error: `toc target file not found: ${resolved}` } : null
+        }
+        const body = findBodySpan(xhtml)
+        if (fragment) {
+          const resolvedAnchor = this.resolveSectionAnchorOffset(xhtml, fragment)
+          if (!resolvedAnchor) {
+            return strictFragment
+              ? { error: `toc anchor #${fragment} not found in ${resolved}` }
+              : { path: resolved, fragment: '', offset: body.contentStart }
+          }
+          return {
+            path: resolved,
+            fragment,
+            offset: resolvedAnchor.offset,
+            anchorId: resolvedAnchor.anchorId,
+          }
+        }
+        return { path: resolved, fragment: '', offset: body.contentStart }
+      }
+
+      let startResolved = resolveHref(entry.href, true)
+      if (startResolved === null) {
+        // Container-only TOC node with empty href: fall back to first descendant with a resolvable href.
+        for (let idx = targetIdx + 1; idx <= subtreeEndIdx; idx += 1) {
+          const candidate = resolveHref(flat[idx]!.entry.href, true)
+          if (candidate !== null) {
+            startResolved = candidate
+            break
+          }
+        }
+      }
+      if (!startResolved) {
+        return { ok: false, error: `toc entry at [${parsedPath.join(',')}] has no resolvable href` }
+      }
+      if ('error' in startResolved) {
+        return { ok: false, error: startResolved.error }
+      }
+      if (startResolved.anchorId) anchorIdResult = startResolved.anchorId
+
+      const spine = this.spinePaths()
+      const spineIdxMap = new Map(spine.map((p, idx) => [p, idx]))
+      const startSpineIdx = spineIdxMap.get(startResolved.path) ?? -1
+
+      let maxDescendantSpineIdx = startSpineIdx
+      for (let idx = targetIdx + 1; idx <= subtreeEndIdx; idx += 1) {
+        const desc = resolveHref(flat[idx]!.entry.href, false)
+        if (desc && !('error' in desc)) {
+          const dIdx = spineIdxMap.get(desc.path) ?? -1
+          if (dIdx > maxDescendantSpineIdx) maxDescendantSpineIdx = dIdx
+        }
+      }
+
+      let nextBoundary: { path: string; fragment: string; offset: number; spineIdx: number } | null = null
+      for (let idx = subtreeEndIdx + 1; idx < flat.length; idx += 1) {
+        const candidate = resolveHref(flat[idx]!.entry.href, false)
+        if (!candidate || 'error' in candidate) continue
+        const candSpineIdx = spineIdxMap.get(candidate.path) ?? -1
+        if (candidate.path === startResolved.path) {
+          if (candidate.offset > startResolved.offset) {
+            nextBoundary = { ...candidate, spineIdx: candSpineIdx }
+            break
+          }
+        } else if (startSpineIdx >= 0 && candSpineIdx > startSpineIdx) {
+          nextBoundary = { ...candidate, spineIdx: candSpineIdx }
+          break
+        }
+      }
+
+      const startXhtml = this.texts.get(startResolved.path) ?? ''
+      const startBody = findBodySpan(startXhtml)
+
+      if (nextBoundary && nextBoundary.path === startResolved.path) {
+        slices.push(makeSlice(startResolved.path, startResolved.offset, nextBoundary.offset))
+      } else if (nextBoundary && startSpineIdx >= 0 && nextBoundary.spineIdx > startSpineIdx) {
+        slices.push(makeSlice(startResolved.path, startResolved.offset, startBody.contentEnd))
+        for (let sIdx = startSpineIdx + 1; sIdx < nextBoundary.spineIdx; sIdx += 1) {
+          const midPath = spine[sIdx]!
+          const midXhtml = this.texts.get(midPath)
+          if (midXhtml === undefined) continue
+          const midBody = findBodySpan(midXhtml)
+          slices.push(makeSlice(midPath, midBody.contentStart, midBody.contentEnd))
+        }
+        if (nextBoundary.fragment) {
+          const endXhtml = this.texts.get(nextBoundary.path) ?? ''
+          const endBody = findBodySpan(endXhtml)
+          if (nextBoundary.offset > endBody.contentStart) {
+            const tailSlice = makeSlice(nextBoundary.path, endBody.contentStart, nextBoundary.offset)
+            if (tailSlice.charCount > 0) {
+              slices.push(tailSlice)
+            }
+          }
+        }
+      } else if (startSpineIdx >= 0 && maxDescendantSpineIdx > startSpineIdx) {
+        slices.push(makeSlice(startResolved.path, startResolved.offset, startBody.contentEnd))
+        for (let sIdx = startSpineIdx + 1; sIdx <= maxDescendantSpineIdx; sIdx += 1) {
+          const midPath = spine[sIdx]!
+          const midXhtml = this.texts.get(midPath)
+          if (midXhtml === undefined) continue
+          const midBody = findBodySpan(midXhtml)
+          slices.push(makeSlice(midPath, midBody.contentStart, midBody.contentEnd))
+        }
+      } else {
+        slices.push(makeSlice(startResolved.path, startResolved.offset, startBody.contentEnd))
+      }
+    } else if (hasHeadingKey) {
+      mode = 'heading'
+      const rawKey = (args.headingKey as string).trim()
+      const hashIdx = rawKey.lastIndexOf('#')
+      if (hashIdx <= 0 || hashIdx === rawKey.length - 1) {
+        return { ok: false, error: `invalid headingKey "${rawKey}"; expected "<path>#<headingIndex>" from scan_headings` }
+      }
+      const path = rawKey.slice(0, hashIdx)
+      const indexStr = rawKey.slice(hashIdx + 1)
+      if (!/^\d+$/.test(indexStr)) {
+        return { ok: false, error: `invalid heading index in headingKey "${rawKey}"` }
+      }
+      const headingIndex = Number.parseInt(indexStr, 10)
+      const xhtml = this.texts.get(path)
+      if (xhtml === undefined) {
+        return this.archive.entries.has(path)
+          ? { ok: false, error: `${path} is a binary file` }
+          : { ok: false, error: `file not found: ${path}` }
+      }
+
+      const scanned = scanBookHeadings(this.pkg, this.texts, this.codec, { paths: [path] })
+      const heading = scanned.find((h) => h.headingIndex === headingIndex)
+      const { metrics } = computeHeadingSectionMetrics(xhtml)
+      const metric = metrics.get(headingIndex)
+      if (!heading || !metric) {
+        return { ok: false, error: `heading not found for key "${rawKey}"` }
+      }
+
+      headingKeyResult = heading.key
+      title = heading.label
+      level = heading.level
+      if (heading.id) anchorIdResult = heading.id
+      slices.push(makeSlice(path, metric.startOffset, metric.endOffset))
+    } else {
+      mode = 'anchor'
+      const path = typeof args.path === 'string' ? args.path.trim() : ''
+      const anchorId = typeof args.anchorId === 'string' ? args.anchorId.trim() : ''
+      if (!path || !anchorId) {
+        return { ok: false, error: 'both path and anchorId are required for anchor mode' }
+      }
+      const xhtml = this.texts.get(path)
+      if (xhtml === undefined) {
+        return this.archive.entries.has(path)
+          ? { ok: false, error: `${path} is a binary file` }
+          : { ok: false, error: `file not found: ${path}` }
+      }
+
+      const anchor = findAnchorSpan(xhtml, anchorId)
+      if (!anchor) {
+        return { ok: false, error: `anchor #${anchorId} not found in ${path}` }
+      }
+
+      anchorIdResult = anchor.id
+      const body = findBodySpan(xhtml)
+
+      if (anchor.enclosingHeadingIndex !== undefined) {
+        const scanned = scanBookHeadings(this.pkg, this.texts, this.codec, { paths: [path] })
+        const heading = scanned.find((h) => h.headingIndex === anchor.enclosingHeadingIndex)
+        const { metrics } = computeHeadingSectionMetrics(xhtml)
+        const metric = metrics.get(anchor.enclosingHeadingIndex)
+        if (metric) {
+          title = heading?.label || `#${anchor.id}`
+          level = heading?.level
+          if (heading) headingKeyResult = heading.key
+          slices.push(makeSlice(path, metric.startOffset, metric.endOffset))
+        }
+      }
+
+      if (slices.length === 0) {
+        const startOffset = anchor.startOffset
+        let rawEnd = body.contentEnd
+        if (anchor.elementEndOffset !== undefined) {
+          rawEnd = anchor.elementEndOffset
+        } else {
+          // If this anchor corresponds to a TOC entry, stop at the next TOC anchor in the same file;
+          // otherwise stop at the next h1–h6 heading (or end of body).
+          const toc = this.readCurrentToc()
+          let tocBoundaryOffset: number | null = null
+          if (toc) {
+            const tocDir = dirname(toc.tocPath)
+            const sameFileOffsets: number[] = []
+            const collect = (nodes: readonly TocEntry[]) => {
+              for (const node of nodes) {
+                const { path: relPath, fragment } = splitFragment(node.href.trim())
+                if (relPath && fragment) {
+                  try {
+                    if (resolvePath(tocDir, relPath) === path) {
+                      const resolved = this.resolveSectionAnchorOffset(xhtml, fragment)
+                      if (resolved) sameFileOffsets.push(resolved.offset)
+                    }
+                  } catch {
+                    // Ignore malformed href
+                  }
+                }
+                collect(node.children)
+              }
+            }
+            collect(toc.entries)
+            const nextTocOffset = sameFileOffsets
+              .filter((off) => off > startOffset)
+              .sort((a, b) => a - b)[0]
+            if (nextTocOffset !== undefined) tocBoundaryOffset = nextTocOffset
+          }
+          if (tocBoundaryOffset !== null) {
+            rawEnd = tocBoundaryOffset
+          } else {
+            const headings = findHeadingSpans(xhtml)
+            const nextHeading = headings.find((h) => h.startOffset > anchor.tagEndOffset)
+            if (nextHeading) rawEnd = nextHeading.startOffset
+          }
+        }
+        const slice = makeSlice(path, startOffset, rawEnd)
+        slices.push(slice)
+        const docAnchor = listDocumentAnchors(xhtml, this.codec).find((a) => a.id === anchor.id)
+        title = docAnchor?.label || `#${anchor.id}`
+      }
+    }
+
+    // Collect sub-headings strictly inside the section slices for easy drill-down.
+    const subHeadings: Array<{
+      key: string
+      path: string
+      level: number
+      label: string
+      id: string
+      line?: number
+    }> = []
+    const firstSlice = slices[0]!
+    for (const slice of slices) {
+      const sliceXhtml = this.texts.get(slice.path)
+      if (!sliceXhtml) continue
+      const spans = findHeadingSpans(sliceXhtml)
+      const scanned = scanBookHeadings(this.pkg, this.texts, this.codec, { paths: [slice.path] })
+      const byIndex = new Map(scanned.map((h) => [h.headingIndex, h]))
+      for (const span of spans) {
+        if (span.startOffset < slice.startOffset || span.startOffset >= slice.endOffset) continue
+        if (slice.path === firstSlice.path && span.startOffset === firstSlice.startOffset) continue
+        const h = byIndex.get(span.index)
+        if (!h) continue
+        subHeadings.push({
+          key: h.key,
+          path: h.path,
+          level: h.level,
+          label: h.label,
+          id: h.id,
+          ...(h.line !== undefined ? { line: h.line } : {}),
+        })
+        if (subHeadings.length >= 100) break
+      }
+      if (subHeadings.length >= 100) break
+    }
+
+    const totalCharCount = slices.reduce((sum, s) => sum + s.charCount, 0)
+    const filesMeta = slices.map((s) => ({
+      path: s.path,
+      startLine: s.startLine,
+      endLine: s.endLine,
+      charCount: s.charCount,
+    }))
+    const lastSlice = slices[slices.length - 1]!
+
+    const baseMeta = {
+      mode,
+      title,
+      ...(level !== undefined ? { level } : {}),
+      ...(tocPathResult ? { tocPath: tocPathResult } : {}),
+      ...(headingKeyResult ? { headingKey: headingKeyResult } : {}),
+      ...(anchorIdResult ? { anchorId: anchorIdResult } : {}),
+      path: firstSlice.path,
+      startLine: firstSlice.startLine,
+      endLine: lastSlice.endLine,
+      files: filesMeta,
+      totalCharCount,
+      subHeadings,
+      ...(childTocEntries ? { childTocEntries } : {}),
+      view,
+    }
+
+    if (view === 'text') {
+      const renderedBlocks: string[] = []
+      for (const slice of slices) {
+        const xhtml = this.texts.get(slice.path) ?? ''
+        const sliceXml = xhtml.slice(slice.startOffset, slice.endOffset)
+        if (slices.length > 1) {
+          renderedBlocks.push(`=== ${slice.path} ===`)
+        }
+        const blocks = HTML_EXTENSIONS.has(extensionOf(slice.path))
+          ? extractReadableBlocks(sliceXml, slice.path, slice.startLine)
+          : sliceXml
+              .split('\n')
+              .map((lineText, idx) => ({ line: slice.startLine + idx, text: lineText.trim() }))
+              .filter((b) => b.text.length > 0)
+        for (const block of blocks) {
+          renderedBlocks.push(`L${block.line}|${block.text}`)
+        }
+      }
+
+      const startBlock = Math.max(0, Math.floor(Number(args.blockOffset ?? 0)) || 0)
+      const outBlocks: string[] = []
+      let chars = 0
+      let endBlock = startBlock
+      let nextIdx = startBlock
+      let truncatedByChars = false
+
+      for (let idx = startBlock; idx < renderedBlocks.length; idx += 1) {
+        const formatted = renderedBlocks[idx]!
+        if (outBlocks.length > 0 && chars + formatted.length + 1 > charBudget) {
+          truncatedByChars = true
+          nextIdx = idx
+          break
+        }
+        if (outBlocks.length === 0 && formatted.length > charBudget) {
+          outBlocks.push(`${formatted.slice(0, charBudget)}…`)
+          endBlock = idx
+          nextIdx = idx + 1
+          truncatedByChars = true
+          break
+        }
+        outBlocks.push(formatted)
+        chars += formatted.length + 1
+        endBlock = idx
+        nextIdx = idx + 1
+      }
+
+      const hasMoreBlocks = nextIdx < renderedBlocks.length
+      const truncated = truncatedByChars || hasMoreBlocks
+      const hint = hasMoreBlocks
+        ? `本节内容未读完，可传入 blockOffset=${nextIdx} 继续翻页${subHeadings.length > 0 || (childTocEntries && childTocEntries.length > 0) ? '，或根据 subHeadings / childTocEntries 下钻读取更小子节' : ''}。`
+        : undefined
+
+      return {
+        ok: true,
+        data: {
+          ...baseMeta,
+          totalBlocks: renderedBlocks.length,
+          startBlock,
+          endBlock: outBlocks.length > 0 ? endBlock : startBlock,
+          nextBlockOffset: hasMoreBlocks ? nextIdx : null,
+          truncated,
+          ...(hint ? { hint } : {}),
+          content: outBlocks.join('\n'),
+        },
+      }
+    }
+
+    // Raw mode: assemble exact line-numbered XHTML for every slice and paginate by charOffset.
+    const rawParts: string[] = []
+    for (const slice of slices) {
+      const xhtml = this.texts.get(slice.path) ?? ''
+      const rawStart = this.expandRawStartToIndent(xhtml, slice.startOffset)
+      const sliceText = xhtml.slice(rawStart, slice.endOffset)
+      const sliceStartLine = offsetToLine(xhtml, rawStart)
+      if (slices.length > 1) {
+        rawParts.push(`=== ${slice.path} ===`)
+      }
+      const sliceLines = sliceText.split('\n')
+      for (let i = 0; i < sliceLines.length; i += 1) {
+        rawParts.push(`${sliceStartLine + i}|${sliceLines[i]}`)
+      }
+    }
+    const fullRaw = rawParts.join('\n')
+    const charOffset = Math.max(0, Math.floor(Number(args.charOffset ?? 0)) || 0)
+
+    if (charOffset >= fullRaw.length) {
+      return {
+        ok: true,
+        data: {
+          ...baseMeta,
+          charOffset,
+          nextCharOffset: null,
+          totalRawChars: fullRaw.length,
+          truncated: false,
+          content: '',
+        },
+      }
+    }
+
+    let endOffset = Math.min(fullRaw.length, charOffset + charBudget)
+    if (endOffset < fullRaw.length) {
+      const lastNl = fullRaw.lastIndexOf('\n', endOffset)
+      if (lastNl > charOffset + Math.floor(charBudget * 0.5)) {
+        endOffset = lastNl + 1
+      }
+    }
+    const content = fullRaw.slice(charOffset, endOffset)
+    const truncated = endOffset < fullRaw.length
+    const hint = truncated
+      ? `本节源码超过 ${charBudget} 字符上限，可传入 charOffset=${endOffset} 继续分片读取，或改用 view: "text" 快速通读。`
+      : undefined
+
+    return {
+      ok: true,
+      data: {
+        ...baseMeta,
+        charOffset,
+        nextCharOffset: truncated ? endOffset : null,
+        totalRawChars: fullRaw.length,
+        truncated,
+        ...(hint ? { hint } : {}),
+        content,
       },
     }
   }

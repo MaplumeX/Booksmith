@@ -100,6 +100,7 @@ describe('AgentWorkspace read tools on real EPUB fixture', () => {
     expect(AGENT_READ_ONLY_TOOL_NAMES).toEqual([
       'list_files',
       'read_file',
+      'read_section',
       'search_book',
       'lint_book',
       'get_metadata',
@@ -110,7 +111,7 @@ describe('AgentWorkspace read tools on real EPUB fixture', () => {
       'inspect_image',
       'inspect_styles',
     ])
-    expect(AGENT_TOOL_NAMES).toHaveLength(31)
+    expect(AGENT_TOOL_NAMES).toHaveLength(32)
     for (const name of AGENT_READ_ONLY_TOOL_NAMES) {
       expect(AGENT_TOOL_NAMES).toContain(name)
       expect(isReadOnlyAgentTool(name)).toBe(true)
@@ -1305,5 +1306,301 @@ describe('AgentWorkspace enhanced book-editing toolkit (batch, structure, ergono
     const proposal = ws.buildProposal('fn-proposal')
     expect(proposal).not.toBeNull()
     expect(proposal!.validationIssues).toEqual([])
+  })
+
+  it('reports endLine and charCount in scan_headings and reads sections by headingKey including minified XHTML', () => {
+    const ws = openEmptyWorkspace()
+    const ch1 = 'EPUB/text/ch001.xhtml'
+    const writeRes = ws.executeTool('write_file', {
+      path: ch1,
+      content: [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE html>',
+        '<html xmlns="http://www.w3.org/1999/xhtml">',
+        '<head><title>第一章</title></head>',
+        '<body>',
+        '<section id="sec-part">',
+        '  <h1 id="h-part">第一编</h1>',
+        '</section>',
+        '<section id="sec-ch1">',
+        '  <h1 id="h-ch1">第一章 总论</h1>',
+        '  <p>总论导语。</p>',
+        '  <h2 id="h-s1">第一节 背景</h2>',
+        '  <p>背景段落一。</p>',
+        '  <p>背景段落二。</p>',
+        '  <h2 id="h-s2">第二节 方法</h2>',
+        '  <p>方法论述。</p>',
+        '</section>',
+        '</body>',
+        '</html>',
+      ].join('\n'),
+    })
+    expect(writeRes.ok).toBe(true)
+
+    const scanned = ws.executeTool('scan_headings', { path: ch1 })
+    expect(scanned.ok).toBe(true)
+    const headings = (
+      scanned.data as {
+        headings: Array<{ key: string; level: number; label: string; line?: number; endLine?: number; charCount?: number }>
+      }
+    ).headings
+    expect(headings).toHaveLength(4)
+    // Empty title-page heading has charCount === 0 and does not swallow next <section>
+    expect(headings[0]).toMatchObject({ label: '第一编', line: 7, endLine: 8, charCount: 0 })
+    // Chapter h1 covers down through h2 sections until end of body
+    expect(headings[1]).toMatchObject({ label: '第一章 总论', line: 10, endLine: 17 })
+    expect(headings[1]!.charCount).toBeGreaterThan(20)
+    // First h2 stops cleanly before second h2
+    expect(headings[2]).toMatchObject({ label: '第一节 背景', line: 12, endLine: 14, charCount: 12 })
+    expect(headings[3]).toMatchObject({ label: '第二节 方法', line: 15, endLine: 17, charCount: 5 })
+
+    // read_section by headingKey (default text view)
+    const sec1 = ws.executeTool('read_section', { headingKey: headings[2]!.key })
+    expect(sec1.ok).toBe(true)
+    const sec1Data = sec1.data as {
+      mode: string
+      title: string
+      level: number
+      startLine: number
+      endLine: number
+      subHeadings: unknown[]
+      content: string
+    }
+    expect(sec1Data.mode).toBe('heading')
+    expect(sec1Data.title).toBe('第一节 背景')
+    expect(sec1Data.level).toBe(2)
+    expect(sec1Data.startLine).toBe(12)
+    expect(sec1Data.endLine).toBe(14)
+    expect(sec1Data.subHeadings).toEqual([])
+    expect(sec1Data.content).toContain('L12|[h2] 第一节 背景')
+    expect(sec1Data.content).toContain('L13|背景段落一。')
+    expect(sec1Data.content).toContain('L14|背景段落二。')
+    expect(sec1Data.content).not.toContain('第二节 方法')
+
+    // Reading parent h1 returns subHeadings for drill-down and preserves verbatim raw indentation
+    const chRaw = ws.executeTool('read_section', { headingKey: headings[1]!.key, view: 'raw' })
+    expect(chRaw.ok).toBe(true)
+    const chRawData = chRaw.data as {
+      subHeadings: Array<{ key: string; label: string }>
+      content: string
+    }
+    expect(chRawData.subHeadings.map((s) => s.label)).toEqual(['第一节 背景', '第二节 方法'])
+    expect(chRawData.content).toContain('10|  <h1 id="h-ch1">第一章 总论</h1>')
+    expect(chRawData.content).not.toContain('第一编')
+
+    // Minified single-line XHTML: read_section slices exact section without pulling the rest of line 1
+    const minified =
+      '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>M</title></head><body><h1>总题</h1><p>前言</p><h2>甲节</h2><p>甲节正文</p><h2>乙节</h2><p>乙节正文</p></body></html>'
+    expect(ws.executeTool('write_file', { path: ch1, content: minified }).ok).toBe(true)
+
+    const miniRaw = ws.executeTool('read_section', { headingKey: `${ch1}#1`, view: 'raw' })
+    expect(miniRaw.ok).toBe(true)
+    const miniRawData = miniRaw.data as { title: string; content: string }
+    expect(miniRawData.title).toBe('甲节')
+    expect(miniRawData.content).toBe('1|<h2>甲节</h2><p>甲节正文</p>')
+
+    const miniText = ws.executeTool('read_section', { headingKey: `${ch1}#1`, view: 'text' })
+    expect(miniText.ok).toBe(true)
+    expect((miniText.data as { content: string }).content).toBe('L1|[h2] 甲节\nL1|甲节正文')
+  })
+
+  it('reads sections by tocPath (pseudo-headings, multi-file TOC, container nodes) and by path + anchorId', () => {
+    const ws = openEmptyWorkspace()
+    const ch1 = 'EPUB/text/ch001.xhtml'
+    expect(
+      ws.executeTool('write_file', {
+        path: ch1,
+        content: [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<html xmlns="http://www.w3.org/1999/xhtml">',
+          '<head><title>Pseudo</title></head>',
+          '<body>',
+          '<p id="p-s1" class="chapter-title">一、伪标题甲</p>',
+          '<p>伪标题甲的正文。</p>',
+          '<p id="p-s2" class="chapter-title">二、伪标题乙</p>',
+          '<p>伪标题乙的正文。</p>',
+          '<aside id="box-note"><p>侧栏补充说明。</p></aside>',
+          '<p>侧栏之后的段落。</p>',
+          '</body>',
+          '</html>',
+        ].join('\n'),
+      }).ok,
+    ).toBe(true)
+
+    const ch2Res = ws.executeTool('create_chapter', {
+      title: '第二章',
+      content: [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<html xmlns="http://www.w3.org/1999/xhtml">',
+        '<head><title>Ch2</title></head>',
+        '<body>',
+        '<h2><a id="part2-lead"></a>第二章正文</h2>',
+        '<p>第二章上半段。</p>',
+        '<h2 id="part3-start">第三部分起点</h2>',
+        '<p>第三部分内容。</p>',
+        '</body>',
+        '</html>',
+      ].join('\n'),
+    })
+    expect(ch2Res.ok).toBe(true)
+    const ch2 = (ch2Res.data as { path: string }).path
+
+    const colophonRes = ws.executeTool('create_chapter', {
+      title: '版权页',
+      content:
+        '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>版权</title></head><body><p>版权所有。</p></body></html>',
+    })
+    expect(colophonRes.ok).toBe(true)
+
+    // Configure TOC with:
+    // [0] Container-only parent (empty href) spanning ch1 pseudo-headings + ch2 upper half
+    //   [0, 0] -> ch001.xhtml#p-s1
+    //   [0, 1] -> ch001.xhtml#p-s2
+    //   [0, 2] -> ch002.xhtml#part2-lead (anchor inside <a> inside <h2>)
+    // [1] -> ch002.xhtml#part3-start (last TOC entry; must not sweep un-indexed colophon)
+    expect(
+      ws.executeTool('update_toc', {
+        entries: [
+          {
+            label: '第一篇 综合',
+            href: '',
+            children: [
+              { label: '伪标题甲', href: 'text/ch001.xhtml#p-s1', children: [] },
+              { label: '伪标题乙', href: 'text/ch001.xhtml#p-s2', children: [] },
+              { label: '第二章正文', href: `text/${ch2.split('/').pop()}#part2-lead`, children: [] },
+            ],
+          },
+          { label: '第三部分', href: `text/${ch2.split('/').pop()}#part3-start`, children: [] },
+        ],
+      }).ok,
+    ).toBe(true)
+
+    // 1. Pseudo-heading leaf TOC node stops precisely before next pseudo-heading TOC entry
+    const pseudo1 = ws.executeTool('read_section', { tocPath: [0, 0] })
+    expect(pseudo1.ok).toBe(true)
+    const pseudo1Data = pseudo1.data as { title: string; content: string }
+    expect(pseudo1Data.title).toBe('伪标题甲')
+    expect(pseudo1Data.content).toContain('伪标题甲的正文。')
+    expect(pseudo1Data.content).not.toContain('伪标题乙')
+
+    // 2. Multi-file container-only parent TOC node spans ch1 + ch2 up to #part3-start
+    const part1 = ws.executeTool('read_section', { tocPath: [0] })
+    expect(part1.ok).toBe(true)
+    const part1Data = part1.data as {
+      files: Array<{ path: string }>
+      childTocEntries: Array<{ path: number[]; label: string }>
+      content: string
+    }
+    expect(part1Data.files.map((f) => f.path)).toEqual([ch1, ch2])
+    expect(part1Data.childTocEntries.map((c) => c.path)).toEqual([
+      [0, 0],
+      [0, 1],
+      [0, 2],
+    ])
+    expect(part1Data.content).toContain(`=== ${ch1} ===`)
+    expect(part1Data.content).toContain(`=== ${ch2} ===`)
+    expect(part1Data.content).toContain('第二章上半段。')
+    expect(part1Data.content).not.toContain('第三部分内容。')
+
+    // 3. Nested <a id="part2-lead"> inside <h2> snaps back to <h2> start so raw XHTML keeps <h2>
+    const nestedAnchorRaw = ws.executeTool('read_section', { tocPath: [0, 2], view: 'raw' })
+    expect(nestedAnchorRaw.ok).toBe(true)
+    expect((nestedAnchorRaw.data as { content: string }).content).toContain('<h2><a id="part2-lead"></a>第二章正文</h2>')
+    expect((nestedAnchorRaw.data as { content: string }).content).not.toContain('第三部分起点')
+
+    // 4. Last TOC entry stops at end of ch2 and does not sweep un-indexed colophon
+    const part3 = ws.executeTool('read_section', { tocPath: [1] })
+    expect(part3.ok).toBe(true)
+    const part3Data = part3.data as { files: Array<{ path: string }>; content: string }
+    expect(part3Data.files.map((f) => f.path)).toEqual([ch2])
+    expect(part3Data.content).toContain('第三部分内容。')
+    expect(part3Data.content).not.toContain('版权所有')
+
+    // 5. Anchor mode on semantic <aside> slices strictly to </aside>
+    const asideSec = ws.executeTool('read_section', { path: ch1, anchorId: 'box-note', view: 'raw' })
+    expect(asideSec.ok).toBe(true)
+    expect((asideSec.data as { content: string }).content).toBe('9|<aside id="box-note"><p>侧栏补充说明。</p></aside>')
+
+    // 6. Anchor mode on pseudo-heading backed by TOC stops at next TOC anchor in file
+    const anchorPseudo = ws.executeTool('read_section', { path: ch1, anchorId: 'p-s1' })
+    expect(anchorPseudo.ok).toBe(true)
+    expect((anchorPseudo.data as { content: string }).content).toContain('伪标题甲的正文。')
+    expect((anchorPseudo.data as { content: string }).content).not.toContain('伪标题乙')
+
+    // 7. Pagination in text and raw views works cleanly
+    const longParas = Array.from({ length: 40 }, (_, i) => `<p>第 ${i + 1} 段长测试文本，用于验证分页游标行为。</p>`).join('\n')
+    expect(
+      ws.executeTool('write_file', {
+        path: ch1,
+        content: `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Long</title></head><body><h1>长节</h1>\n${longParas}\n</body></html>`,
+      }).ok,
+    ).toBe(true)
+    const page1 = ws.executeTool('read_section', { headingKey: `${ch1}#0`, maxChars: 500 })
+    expect(page1.ok).toBe(true)
+    const p1Data = page1.data as { truncated: boolean; nextBlockOffset: number | null; content: string }
+    expect(p1Data.truncated).toBe(true)
+    expect(p1Data.nextBlockOffset).toBeGreaterThan(0)
+    const page2 = ws.executeTool('read_section', {
+      headingKey: `${ch1}#0`,
+      maxChars: 500,
+      blockOffset: p1Data.nextBlockOffset!,
+    })
+    expect(page2.ok).toBe(true)
+    expect((page2.data as { content: string }).content).not.toBe(p1Data.content)
+
+    const rawPage1 = ws.executeTool('read_section', { headingKey: `${ch1}#0`, view: 'raw', maxChars: 500 })
+    expect(rawPage1.ok).toBe(true)
+    const rp1Data = rawPage1.data as { truncated: boolean; nextCharOffset: number | null }
+    expect(rp1Data.truncated).toBe(true)
+    expect(rp1Data.nextCharOffset).toBeGreaterThan(0)
+    const rawPage2 = ws.executeTool('read_section', {
+      headingKey: `${ch1}#0`,
+      view: 'raw',
+      maxChars: 500,
+      charOffset: rp1Data.nextCharOffset!,
+    })
+    expect(rawPage2.ok).toBe(true)
+    expect((rawPage2.data as { content: string }).content.length).toBeGreaterThan(0)
+
+    // 8. Invalid / conflicting arguments fail cleanly
+    expect(ws.executeTool('read_section', {}).ok).toBe(false)
+    expect(ws.executeTool('read_section', { tocPath: [0], headingKey: `${ch1}#0` }).ok).toBe(false)
+    expect(ws.executeTool('read_section', { tocPath: [99] }).ok).toBe(false)
+    expect(ws.executeTool('read_section', { headingKey: `${ch1}#99` }).ok).toBe(false)
+    expect(ws.executeTool('read_section', { path: ch1, anchorId: 'missing-id' }).ok).toBe(false)
+  })
+
+  it('reads TOC entries and scanned headings cleanly on the real EPUB fixture', () => {
+    const ws = openFixtureWorkspace()
+    const tocRes = ws.executeTool('get_toc')
+    expect(tocRes.ok).toBe(true)
+    const tocEntries = (tocRes.data as { entries: Array<{ path: number[]; label: string; href: string }> }).entries
+    expect(tocEntries.length).toBeGreaterThan(0)
+
+    const firstToc = tocEntries.find((e) => e.href.trim().length > 0)!
+    const byToc = ws.executeTool('read_section', { tocPath: firstToc.path })
+    expect(byToc.ok).toBe(true)
+    const byTocData = byToc.data as { title: string; files: unknown[]; content: string }
+    expect(byTocData.title).toBe(firstToc.label)
+    expect(byTocData.files.length).toBeGreaterThan(0)
+    expect(byTocData.content.length).toBeGreaterThan(0)
+
+    const headingsRes = ws.executeTool('scan_headings', { limit: 10 })
+    expect(headingsRes.ok).toBe(true)
+    const headings = (
+      headingsRes.data as {
+        headings: Array<{ key: string; label: string; line?: number; endLine?: number; charCount?: number }>
+      }
+    ).headings
+    expect(headings.length).toBeGreaterThan(0)
+    const firstHeading = headings[0]!
+    expect(typeof firstHeading.line).toBe('number')
+    expect(typeof firstHeading.endLine).toBe('number')
+    expect(firstHeading.endLine!).toBeGreaterThanOrEqual(firstHeading.line!)
+    expect(typeof firstHeading.charCount).toBe('number')
+
+    const byHeading = ws.executeTool('read_section', { headingKey: firstHeading.key })
+    expect(byHeading.ok).toBe(true)
+    expect((byHeading.data as { title: string }).title).toBe(firstHeading.label)
   })
 })
