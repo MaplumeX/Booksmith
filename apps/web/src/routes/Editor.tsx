@@ -163,6 +163,7 @@ import {
 } from '../state/proposalReview'
 import {
   basename,
+  compareFileNames,
   extensionOf,
   groupFiles,
   loadBook,
@@ -1505,7 +1506,7 @@ export function Editor({ bookId }: { bookId: string }) {
       const ordered = [...paths].sort((a, b) => {
         const ai = spine.indexOf(a)
         const bi = spine.indexOf(b)
-        if (ai < 0 && bi < 0) return a.localeCompare(b, 'en')
+        if (ai < 0 && bi < 0) return compareFileNames(a, b)
         if (ai < 0) return 1
         if (bi < 0) return -1
         return ai - bi
