@@ -1681,4 +1681,137 @@ describe('agent providers & runner with local mock LLM servers', () => {
     expect(cappedListData.files!.length).toBeGreaterThan(50)
     expect(cappedListData.files!.length).toBeLessThan(400)
   })
+
+  it('recovers from upstream context-overflow errors by compacting to the disclosed limit and requests stream usage', async () => {
+    let streamAttempts = 0
+    let sawIncludeUsage = false
+    let compactTriggered = false
+
+    const overflowServer = createServer(async (req, res) => {
+      if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+        const chunks: Buffer[] = []
+        for await (const chunk of req) chunks.push(chunk as Buffer)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          stream?: boolean
+          stream_options?: { include_usage?: boolean }
+          messages?: Array<{ role: string; content: string }>
+        }
+
+        if (!body.stream) {
+          compactTriggered = true
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              id: 'cmp_overflow',
+              object: 'chat.completion',
+              created: 1700000000,
+              model: 'local-small-4k',
+              choices: [
+                {
+                  index: 0,
+                  message: { role: 'assistant', content: '【超窗自愈摘要】已压缩早期校对记录。' },
+                  finish_reason: 'stop',
+                },
+              ],
+              usage: { prompt_tokens: 300, completion_tokens: 40, total_tokens: 340 },
+            }),
+          )
+          return
+        }
+
+        streamAttempts += 1
+        if (body.stream_options?.include_usage === true) {
+          sawIncludeUsage = true
+        }
+
+        if (streamAttempts === 1) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 'context_length_exceeded',
+                message:
+                  "This model's maximum context length is 4096 tokens. However, your messages resulted in 6200 tokens.",
+              },
+            }),
+          )
+          return
+        }
+
+        expect(JSON.stringify(body.messages)).toContain('【超窗自愈摘要】')
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+        })
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl_recovered',
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: 'local-small-4k',
+            choices: [{ index: 0, delta: { role: 'assistant', content: '已自动降窗并继续完成回答。' }, finish_reason: null }],
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl_recovered',
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: 'local-small-4k',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1450, completion_tokens: 20, total_tokens: 1470 },
+          })}\n\n`,
+        )
+        res.write('data: [DONE]\n\n')
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    const overflowUrl = await new Promise<string>((resolve) => {
+      overflowServer.listen(0, '127.0.0.1', () => {
+        const addr = overflowServer.address()
+        resolve(addr && typeof addr === 'object' ? `http://127.0.0.1:${addr.port}` : '')
+      })
+    })
+
+    try {
+      const { archive } = openEpub(createEmptyEpub({ title: '超窗恢复测试书' }), nodeXmlCodec.parse)
+      const history = [
+        { id: 'h1', role: 'user' as const, content: '第一轮详细记录：'.concat('章节内容。'.repeat(120)) },
+        { id: 'h2', role: 'assistant' as const, content: '第一轮分析结果：'.concat('修改建议。'.repeat(120)) },
+        { id: 'h3', role: 'user' as const, content: '第二轮继续检查。' },
+        { id: 'h4', role: 'assistant' as const, content: '第二轮结论正常。' },
+      ]
+
+      const events: AgentStreamEvent[] = []
+      const res = await runAgentTurn({
+        archive,
+        provider: {
+          provider: 'openai-compatible',
+          baseUrl: `${overflowUrl}/v1`,
+          model: 'local-small-4k',
+          apiKey: null,
+        },
+        history,
+        userMessage: '继续第三轮校对',
+        approvalMode: 'ask',
+        contextWindow: 128_000,
+        onEvent: (event) => events.push(event),
+      })
+
+      expect(res.error).toBeNull()
+      expect(res.content).toContain('已自动降窗并继续完成回答')
+      expect(sawIncludeUsage).toBe(true)
+      expect(compactTriggered).toBe(true)
+      expect(streamAttempts).toBe(2)
+      expect(res.learnedContextWindow).toBe(4096)
+      expect(res.usage).toEqual({ inputTokens: 1450, contextWindow: 4096 })
+      expect(events.some((e) => e.type === 'compacted' && e.notice.contextWindow === 4096)).toBe(true)
+    } finally {
+      await new Promise<void>((resolve) => overflowServer.close(() => resolve()))
+    }
+  })
 })

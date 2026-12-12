@@ -6566,6 +6566,86 @@ input {
   white-space: nowrap;
 }
 
+.agent-model-chip-ctx {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+
+.agent-model-chip-ctx:hover,
+.agent-model-chip-ctx.is-editing {
+  background: var(--hover-bg);
+  color: var(--text);
+}
+
+.agent-model-chip-ctx.is-override {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.agent-model-chip-ctx.is-default-fallback {
+  color: var(--status-warn-fg);
+}
+
+.agent-context-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.agent-context-hint code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.agent-model-override-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+}
+
+.agent-model-override-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-model-override-label code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.agent-model-override-row input {
+  width: 140px;
+  min-width: 110px;
+  flex: 1 1 120px;
+}
+
+.agent-model-override-error {
+  width: 100%;
+  margin: 0;
+  font-size: 11px;
+  color: var(--status-err-fg);
+}
+
 .agent-model-chip-remove {
   display: inline-flex;
   align-items: center;

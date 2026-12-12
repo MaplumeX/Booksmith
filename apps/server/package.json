@@ -11,6 +11,7 @@
     "db:dev": "tsx scripts/dev-db.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/migrate.ts",
+    "catalog:sync": "tsx scripts/sync-model-catalog.mjs",
     "reset-password": "tsx scripts/reset-password.ts"
   },
   "dependencies": {

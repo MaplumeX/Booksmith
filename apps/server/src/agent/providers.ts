@@ -1,7 +1,7 @@
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { APICallError, RetryError, generateText, type LanguageModel } from 'ai'
-import { extractModelContextWindows } from './contextWindow'
+import { extractModelContextWindows, extractOllamaShowContextWindow } from './contextWindow'
 
 /**
  * Dual-protocol LLM provider factory (OpenAI-compatible & Anthropic) via Vercel AI SDK.
@@ -55,6 +55,41 @@ function normalizeAnthropicBaseUrl(baseUrl: string): string {
   return baseUrl
 }
 
+function deriveOllamaShowUrl(baseUrl: string): string | null {
+  try {
+    const parsed = new URL(baseUrl)
+    // Strip trailing `/v1` or `/api` so `http://127.0.0.1:11434/v1` -> `http://127.0.0.1:11434/api/show`.
+    const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/(?:v1|api)$/i, '')
+    parsed.pathname = `${cleanPath}/api/show`
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+function looksLikeOllamaEndpoint(baseUrl: string, payload?: unknown): boolean {
+  try {
+    const parsed = new URL(baseUrl)
+    if (parsed.port === '11434' || parsed.hostname.toLowerCase().includes('ollama')) return true
+    if (parsed.pathname.toLowerCase().includes('ollama')) return true
+  } catch {
+    // ignore
+  }
+  if (payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>
+    if (Array.isArray(rec.models) && !Array.isArray(rec.data)) return true
+    if (Array.isArray(rec.data)) {
+      const first = rec.data[0]
+      if (first && typeof first === 'object' && (first as Record<string, unknown>).owned_by === 'library') {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export function createLanguageModel(config: ResolvedProviderConfig): LanguageModel {
   const cleanUrl = validateBaseUrl(config.baseUrl)
   const modelId = config.model.trim()
@@ -68,10 +103,13 @@ export function createLanguageModel(config: ResolvedProviderConfig): LanguageMod
     return provider(modelId)
   }
 
+  // Request `stream_options.include_usage` so OpenAI-compatible streams report real input token counts.
+  // See ADR 2026-12-12-dynamic-model-context-window-catalog.
   const provider = createOpenAICompatible({
     name: 'booksmith-openai-compatible',
     baseURL: cleanUrl,
     supportsMultiPartToolContent: true,
+    includeUsage: true,
     ...(config.apiKey ? { apiKey: config.apiKey } : {}),
   })
   return provider.chatModel(modelId)
@@ -139,7 +177,16 @@ export interface ProviderModelsResult {
   error?: string
 }
 
-const MAX_FETCHED_MODELS = 500
+const MAX_FETCHED_MODELS = 5_000
+const OLLAMA_SHOW_CONCURRENCY = 4
+const OLLAMA_SHOW_AUTO_LIMIT = 12
+const PROBE_CACHE_TTL_MS = 10 * 60 * 1000
+
+const probeCache = new Map<string, { value: number | null; expiresAt: number }>()
+
+export function clearProviderProbeCache(): void {
+  probeCache.clear()
+}
 
 function extractModelIds(payload: unknown): string[] {
   if (!payload || typeof payload !== 'object') return []
@@ -174,6 +221,65 @@ function extractModelIds(payload: unknown): string[] {
   }
 
   return Array.from(found).sort((a, b) => a.localeCompare(b))
+}
+
+/**
+ * Probes Ollama's native `POST /api/show` endpoint for a model's real `num_ctx` / `context_length`,
+ * because Ollama's OpenAI-compatible `/v1/models` endpoint omits context window metadata.
+ */
+export async function probeOllamaModelContextWindow(
+  baseUrl: string,
+  model: string,
+  apiKey: string | null = null,
+  timeoutMs = 2_500,
+): Promise<number | null> {
+  const showUrl = deriveOllamaShowUrl(baseUrl)
+  const trimmedModel = model.trim()
+  if (!showUrl || !trimmedModel) return null
+
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'application/json',
+  }
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`
+
+  try {
+    const response = await fetch(showUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: trimmedModel }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!response.ok) return null
+    const payload = (await response.json().catch(() => null)) as unknown
+    return extractOllamaShowContextWindow(payload)
+  } catch {
+    return null
+  }
+}
+
+async function probeOllamaBatch(
+  baseUrl: string,
+  models: string[],
+  apiKey: string | null,
+  timeoutMs: number,
+): Promise<Record<string, number>> {
+  const out: Record<string, number> = {}
+  const queue = models.slice(0, OLLAMA_SHOW_AUTO_LIMIT)
+  let cursor = 0
+
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const idx = cursor
+      cursor += 1
+      const modelId = queue[idx]!
+      const ctx = await probeOllamaModelContextWindow(baseUrl, modelId, apiKey, timeoutMs)
+      if (ctx !== null) out[modelId] = ctx
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(OLLAMA_SHOW_CONCURRENCY, queue.length) }, () => worker()))
+  return out
 }
 
 /**
@@ -219,7 +325,7 @@ export async function fetchProviderModels(
           ok: false,
           models: [],
           errorCode: 'auth_failed',
-          error: `模型列表鉴权失败（HTTP ${response.status}），请检查 API Key 或手动填写模型名`,
+          error: `模型列表鉴权失败（HTTP ${response.status}），请检查 API Key 或权限`,
         }
       }
       if (response.status === 404 || response.status === 405) {
@@ -248,7 +354,7 @@ export async function fetchProviderModels(
 
     const payload = (await response.json().catch(() => null)) as unknown
     const models = extractModelIds(payload)
-    const modelContextWindows = extractModelContextWindows(payload)
+    let modelContextWindows = extractModelContextWindows(payload)
     if (models.length === 0) {
       return {
         ok: false,
@@ -257,6 +363,18 @@ export async function fetchProviderModels(
         error: '服务端点未返回可识别的模型列表，请手动填写模型名称',
       }
     }
+
+    if (
+      config.provider === 'openai-compatible' &&
+      looksLikeOllamaEndpoint(cleanUrl, payload)
+    ) {
+      const missing = models.filter((m) => modelContextWindows[m] === undefined)
+      if (missing.length > 0) {
+        const ollamaWindows = await probeOllamaBatch(cleanUrl, missing, config.apiKey, Math.min(2_500, timeoutMs))
+        modelContextWindows = { ...ollamaWindows, ...modelContextWindows }
+      }
+    }
+
     return {
       ok: true,
       models,
@@ -266,6 +384,67 @@ export async function fetchProviderModels(
     const classified = classifyProviderError(error)
     return { ok: false, models: [], errorCode: classified.code, error: classified.message }
   }
+}
+
+/**
+ * Quietly probes a provider for a specific model's context window (trying `/models` first, then
+ * Ollama `/api/show` for OpenAI-compatible endpoints) with an in-memory TTL cache so turns never
+ * repeatedly hit metadata endpoints.
+ */
+export async function probeModelContextWindowFromProvider(
+  config: ResolvedProviderConfig,
+  timeoutMs = 2_500,
+): Promise<number | null> {
+  let cleanUrl: string
+  try {
+    cleanUrl = validateBaseUrl(config.baseUrl)
+  } catch {
+    return null
+  }
+  const modelId = config.model.trim()
+  if (!modelId) return null
+
+  const cacheKey = `${config.provider}|${cleanUrl}|${modelId}`
+  const now = Date.now()
+  const cached = probeCache.get(cacheKey)
+  if (cached && cached.expiresAt > now) {
+    return cached.value
+  }
+
+  let detected: number | null = null
+
+  if (config.provider === 'openai-compatible' && looksLikeOllamaEndpoint(cleanUrl)) {
+    detected = await probeOllamaModelContextWindow(cleanUrl, modelId, config.apiKey, timeoutMs)
+  }
+
+  if (detected === null) {
+    const fetched = await fetchProviderModels(
+      { provider: config.provider, baseUrl: cleanUrl, apiKey: config.apiKey },
+      timeoutMs,
+    )
+    if (fetched.ok && fetched.modelContextWindows) {
+      const exact = fetched.modelContextWindows[modelId]
+      if (typeof exact === 'number') {
+        detected = exact
+      } else {
+        const lower = modelId.toLowerCase()
+        for (const [k, v] of Object.entries(fetched.modelContextWindows)) {
+          if (k.toLowerCase() === lower || k.toLowerCase() === `models/${lower}`) {
+            detected = v
+            break
+          }
+        }
+      }
+    }
+  }
+
+  if (detected === null && config.provider === 'openai-compatible' && !looksLikeOllamaEndpoint(cleanUrl)) {
+    detected = await probeOllamaModelContextWindow(cleanUrl, modelId, config.apiKey, timeoutMs)
+  }
+
+  if (probeCache.size > 500) probeCache.clear()
+  probeCache.set(cacheKey, { value: detected, expiresAt: now + PROBE_CACHE_TTL_MS })
+  return detected
 }
 
 export async function testProfileConnection(

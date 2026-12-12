@@ -1,6 +1,7 @@
 import cookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
 import Fastify, { type FastifyInstance } from 'fastify'
+import { getDefaultModelCatalog } from './agent/modelCatalog'
 import { createRateLimiter } from './auth/rateLimit'
 import { SESSION_COOKIE, SessionStore } from './auth/session'
 import { loadConfig, type Config } from './config'
@@ -25,6 +26,8 @@ export interface CreateAppOptions {
   databaseUrl?: string
   /** Interval in ms between SSE comment heartbeats on active Agent streams; defaults to 2000ms. */
   agentSseHeartbeatMs?: number
+  /** Disable background `models.dev` catalog refreshes (defaults to disabled under Vitest/test). */
+  enableCatalogRefresh?: boolean
 }
 
 export async function createApp(options: CreateAppOptions = {}): Promise<FastifyInstance> {
@@ -33,6 +36,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   const sessions = new SessionStore(db, config.sessionTtlDays)
   const loginLimiter = createRateLimiter({ max: 5, windowMs: 15 * 60 * 1000 })
   const fileStore = createPostgresFileStore(db)
+  const shouldRefreshCatalog =
+    options.enableCatalogRefresh ?? (process.env.NODE_ENV !== 'test' && !process.env.VITEST)
+  const modelCatalog = getDefaultModelCatalog()
+  if (shouldRefreshCatalog) {
+    modelCatalog.startPeriodicRefresh()
+  }
 
   const app = Fastify({ logger: false, bodyLimit: MAX_UPLOAD_BYTES })
   await app.register(cookie)
@@ -55,6 +64,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Fastify
   })
 
   app.addHook('onClose', async () => {
+    if (shouldRefreshCatalog) {
+      modelCatalog.stopPeriodicRefresh()
+    }
     await sql.end()
   })
 

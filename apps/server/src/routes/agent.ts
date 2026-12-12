@@ -5,7 +5,9 @@ import {
   normalizeContextWindow,
   normalizeModelContextWindows,
   resolveContextWindow,
+  type ResolvedContextWindow,
 } from '../agent/contextWindow'
+import { getDefaultModelCatalog } from '../agent/modelCatalog'
 import {
   AgentKeyDecryptError,
   AgentSecretNotConfiguredError,
@@ -16,6 +18,7 @@ import {
   fetchProviderModels,
   InvalidProviderConfigError,
   isAgentProvider,
+  probeModelContextWindowFromProvider,
   testProfileConnection,
   validateBaseUrl,
   type AgentProviderType,
@@ -75,6 +78,8 @@ export interface AgentProfileDto {
   models: string[]
   contextWindow: number | null
   modelContextWindows: Record<string, number>
+  modelContextOverrides: Record<string, number>
+  resolvedContextWindows: Record<string, ResolvedContextWindow>
   hasApiKey: boolean
   apiKeyLast4: string | null
   isDefault: boolean
@@ -195,18 +200,76 @@ function parseProposalResolution(raw: unknown): ProposalResolution | null {
   return Object.keys(out).length > 0 ? out : null
 }
 
+function prioritizeModelContextWindows(
+  raw: unknown,
+  preferredModels: readonly string[],
+  maxEntries = 2_000,
+): Record<string, number> {
+  const normalized = normalizeModelContextWindows(raw)
+  const out: Record<string, number> = {}
+  let count = 0
+  for (const modelId of preferredModels) {
+    const trimmed = modelId.trim()
+    if (!trimmed) continue
+    const exact = normalized[trimmed]
+    if (exact !== undefined && out[trimmed] === undefined) {
+      out[trimmed] = exact
+      count += 1
+    }
+  }
+  for (const [key, val] of Object.entries(normalized)) {
+    if (count >= maxEntries) break
+    if (out[key] === undefined) {
+      out[key] = val
+      count += 1
+    }
+  }
+  return out
+}
+
+function parseModelContextOverridesInput(raw: unknown): { ok: true; value: Record<string, number> } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true, value: {} }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false }
+  const out: Record<string, number> = {}
+  for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
+    const key = rawKey.trim()
+    if (!key) continue
+    if (rawVal === null || rawVal === undefined || rawVal === '') continue
+    const parsed = normalizeContextWindow(rawVal)
+    if (parsed === null) return { ok: false }
+    out[key] = parsed
+  }
+  return { ok: true, value: out }
+}
+
 function toProfileDto(row: AgentProfile): AgentProfileDto {
   const parsed = safeJsonParse<unknown>(row.modelsJson, null)
+  const models = normalizeProfileModels(row.model, parsed)
+  const contextWindow = normalizeContextWindow(row.contextWindow)
   const modelContextWindows = normalizeModelContextWindows(safeJsonParse<unknown>(row.modelContextWindowsJson, null))
+  const modelContextOverrides = normalizeModelContextWindows(
+    safeJsonParse<unknown>(row.modelContextOverridesJson, null),
+  )
+  const resolvedContextWindows: Record<string, ResolvedContextWindow> = {}
+  for (const modelId of models) {
+    resolvedContextWindows[modelId] = resolveContextWindow({
+      model: modelId,
+      profileContextWindow: contextWindow,
+      modelContextOverrides,
+      modelContextWindows,
+    })
+  }
   return {
     id: row.id,
     name: row.name,
     provider: isAgentProvider(row.provider) ? row.provider : 'openai-compatible',
     baseUrl: row.baseUrl,
     model: row.model,
-    models: normalizeProfileModels(row.model, parsed),
-    contextWindow: normalizeContextWindow(row.contextWindow),
+    models,
+    contextWindow,
     modelContextWindows,
+    modelContextOverrides,
+    resolvedContextWindows,
     hasApiKey: Boolean(row.apiKeyCiphertext),
     apiKeyLast4: row.apiKeyLast4,
     isDefault: row.isDefault,
@@ -552,7 +615,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentDeps): void
         })
       }
     }
-    const modelContextWindows = normalizeModelContextWindows(body.modelContextWindows)
+    const modelContextWindows = prioritizeModelContextWindows(body.modelContextWindows, finalModels)
+    const parsedOverrides = parseModelContextOverridesInput(body.modelContextOverrides)
+    if (!parsedOverrides.ok) {
+      return reply.code(400).send({
+        error: 'invalid_context_window',
+        message: '按模型覆盖的上下文窗口需为 2048–10000000 之间的正整数',
+      })
+    }
+    const modelContextOverrides = parsedOverrides.value
 
     let baseUrl: string
     let encrypted: { ciphertext: string | null; last4: string | null }
@@ -585,6 +656,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentDeps): void
         modelsJson: JSON.stringify(finalModels),
         contextWindow,
         modelContextWindowsJson: Object.keys(modelContextWindows).length > 0 ? JSON.stringify(modelContextWindows) : null,
+        modelContextOverridesJson:
+          Object.keys(modelContextOverrides).length > 0 ? JSON.stringify(modelContextOverrides) : null,
         apiKeyCiphertext: encrypted.ciphertext,
         apiKeyLast4: encrypted.last4,
         isDefault: shouldBeDefault,
@@ -676,10 +749,33 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentDeps): void
       }
     }
 
+    const endpointChanged =
+      (updates.baseUrl !== undefined && updates.baseUrl !== existing.baseUrl) ||
+      (updates.provider !== undefined && updates.provider !== existing.provider)
+    const effectiveModelsForWindows =
+      updates.modelsJson !== undefined
+        ? normalizeProfileModels(updates.model ?? existing.model, safeJsonParse<unknown>(updates.modelsJson, null))
+        : existingModels
+
     if (body.modelContextWindows !== undefined) {
-      const normalizedMap = normalizeModelContextWindows(body.modelContextWindows)
+      const normalizedMap = prioritizeModelContextWindows(body.modelContextWindows, effectiveModelsForWindows)
       updates.modelContextWindowsJson =
         Object.keys(normalizedMap).length > 0 ? JSON.stringify(normalizedMap) : null
+    } else if (endpointChanged) {
+      // Clear stale provider metadata when switching endpoints unless the caller supplied fresh values.
+      updates.modelContextWindowsJson = null
+    }
+
+    if (body.modelContextOverrides !== undefined) {
+      const parsedOverrides = parseModelContextOverridesInput(body.modelContextOverrides)
+      if (!parsedOverrides.ok) {
+        return reply.code(400).send({
+          error: 'invalid_context_window',
+          message: '按模型覆盖的上下文窗口需为 2048–10000000 之间的正整数',
+        })
+      }
+      updates.modelContextOverridesJson =
+        Object.keys(parsedOverrides.value).length > 0 ? JSON.stringify(parsedOverrides.value) : null
     }
 
     if (body.clearApiKey === true) {
@@ -793,6 +889,37 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentDeps): void
 
     const result = await fetchProviderModels({ provider, baseUrl, apiKey })
     return reply.send(result)
+  })
+
+  app.post('/api/agent/context-window/resolve', async (request, reply) => {
+    const user = requireUser(request, reply)
+    if (!user) return
+
+    const body = (request.body ?? {}) as Record<string, unknown>
+    const rawModels = Array.isArray(body.models) ? body.models : []
+    const models = rawModels
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim())
+      .slice(0, MAX_PROFILE_MODELS)
+
+    const profileContextWindow = normalizeContextWindow(body.contextWindow)
+    const modelContextWindows = normalizeModelContextWindows(body.modelContextWindows)
+    const modelContextOverrides = normalizeModelContextWindows(body.modelContextOverrides)
+
+    const resolved: Record<string, ResolvedContextWindow> = {}
+    for (const modelId of models) {
+      resolved[modelId] = resolveContextWindow({
+        model: modelId,
+        profileContextWindow,
+        modelContextOverrides,
+        modelContextWindows,
+      })
+    }
+
+    return reply.send({
+      resolved,
+      catalog: getDefaultModelCatalog().getStatus(),
+    })
   })
 
   // --- Per-book threads ---
@@ -1220,11 +1347,40 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentDeps): void
       const profileModelWindows = normalizeModelContextWindows(
         safeJsonParse<unknown>(profile.modelContextWindowsJson, null),
       )
-      const resolvedWindow = resolveContextWindow({
+      const profileModelOverrides = normalizeModelContextWindows(
+        safeJsonParse<unknown>(profile.modelContextOverridesJson, null),
+      )
+      const resolvedProviderType = isAgentProvider(profile.provider) ? profile.provider : 'openai-compatible'
+      let resolvedWindow = resolveContextWindow({
         model: effectiveModel,
         profileContextWindow: profile.contextWindow,
+        modelContextOverrides: profileModelOverrides,
         modelContextWindows: profileModelWindows,
       })
+
+      // Opportunistically probe the provider (`/models` or Ollama `/api/show`) once per model when
+      // no manual override or cached provider limit exists yet.
+      if (
+        !controller.signal.aborted &&
+        (resolvedWindow.source === 'catalog' || resolvedWindow.source === 'default')
+      ) {
+        const probed = await probeModelContextWindowFromProvider({
+          provider: resolvedProviderType,
+          baseUrl: profile.baseUrl,
+          model: effectiveModel,
+          apiKey,
+        })
+        if (probed !== null) {
+          profileModelWindows[effectiveModel] = probed
+          resolvedWindow = { contextWindow: probed, source: 'provider' }
+          await db
+            .update(agentProfiles)
+            .set({ modelContextWindowsJson: JSON.stringify(profileModelWindows) })
+            .where(eq(agentProfiles.id, profile.id))
+            .catch(() => undefined)
+        }
+      }
+
       const sameModelAsLastTurn = thread.profileId === profile.id && thread.model === effectiveModel
 
       const result = await runAgentTurn({
@@ -1233,7 +1389,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentDeps): void
         loadBinary,
         overlay,
         provider: {
-          provider: isAgentProvider(profile.provider) ? profile.provider : 'openai-compatible',
+          provider: resolvedProviderType,
           baseUrl: profile.baseUrl,
           model: effectiveModel,
           apiKey,
@@ -1255,6 +1411,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentDeps): void
           writeEvent(event)
         },
       })
+
+      if (result.learnedContextWindow) {
+        const updatedWindows = {
+          ...profileModelWindows,
+          [effectiveModel]: result.learnedContextWindow,
+        }
+        await db
+          .update(agentProfiles)
+          .set({ modelContextWindowsJson: JSON.stringify(updatedWindows) })
+          .where(eq(agentProfiles.id, profile.id))
+          .catch(() => undefined)
+      }
 
       const hasPartialOutput = Boolean(
         result.content.trim() || result.reasoning.trim() || result.toolCalls.length > 0 || result.proposal,

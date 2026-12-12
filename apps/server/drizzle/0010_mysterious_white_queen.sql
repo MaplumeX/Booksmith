@@ -1,0 +1,1 @@
+ALTER TABLE "agent_profiles" ADD COLUMN "model_context_overrides_json" text;

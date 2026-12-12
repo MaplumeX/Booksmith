@@ -22,8 +22,10 @@ import {
   api,
   type AgentApprovalMode,
   type AgentConnectionTestResult,
+  type AgentContextWindowSource,
   type AgentProfileDto,
   type AgentProviderType,
+  type AgentResolvedContextWindow,
   type AgentUserSettingsDto,
 } from '../api/client'
 import { Button } from './Button'
@@ -80,8 +82,8 @@ const TEMPLATES: TemplatePreset[] = [
     name: 'Anthropic Claude',
     provider: 'anthropic',
     baseUrl: 'https://api.anthropic.com/v1',
-    model: 'claude-sonnet-4-20250514',
-    models: ['claude-sonnet-4-20250514', 'claude-opus-4-20250514'],
+    model: 'claude-sonnet-4-6',
+    models: ['claude-sonnet-4-6', 'claude-opus-4-6'],
   },
   {
     id: 'deepseek',
@@ -111,6 +113,7 @@ interface DraftForm {
   models: string[]
   contextWindow: string
   modelContextWindows: Record<string, number>
+  modelContextOverrides: Record<string, number>
   apiKey: string
   clearApiKey: boolean
   isDefault: boolean
@@ -124,9 +127,29 @@ const EMPTY_FORM: DraftForm = {
   models: [],
   contextWindow: '',
   modelContextWindows: {},
+  modelContextOverrides: {},
   apiKey: '',
   clearApiKey: false,
   isDefault: false,
+}
+
+const CONTEXT_SOURCE_LABEL: Record<AgentContextWindowSource, string> = {
+  model_override: '单模型手动覆盖',
+  override: '预设手动覆盖',
+  provider: '供应商接口探测',
+  catalog: 'models.dev 目录',
+  default: '默认兜底 128K',
+}
+
+function formatCompactContextWindow(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000
+    return `${Number.isInteger(m) ? m : m.toFixed(1).replace(/\.0$/, '')}M`
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}K`
+  }
+  return String(tokens)
 }
 
 const DEFAULT_USER_SETTINGS: AgentUserSettingsDto = {
@@ -187,6 +210,10 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
   const [fetchedModels, setFetchedModels] = useState<string[] | null>(null)
   const [fetchModelsError, setFetchModelsError] = useState<string | null>(null)
   const [modelPickerQuery, setModelPickerQuery] = useState('')
+  const [resolvedWindows, setResolvedWindows] = useState<Record<string, AgentResolvedContextWindow>>({})
+  const [editingModelOverride, setEditingModelOverride] = useState<string | null>(null)
+  const [modelOverrideInput, setModelOverrideInput] = useState('')
+  const [modelOverrideError, setModelOverrideError] = useState<string | null>(null)
 
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
@@ -207,12 +234,17 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
     setFetchedModels(null)
     setFetchModelsError(null)
     setModelPickerQuery('')
+    setEditingModelOverride(null)
+    setModelOverrideInput('')
+    setModelOverrideError(null)
     if (!profile) {
       setSelectedId(null)
+      setResolvedWindows({})
       setForm({ ...EMPTY_FORM, isDefault: totalCount === 0 })
       return
     }
     setSelectedId(profile.id)
+    setResolvedWindows(profile.resolvedContextWindows ?? {})
     setForm({
       name: profile.name,
       provider: profile.provider,
@@ -221,6 +253,7 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
       models: normalizeModelList(profile.model, profile.models),
       contextWindow: profile.contextWindow ? String(profile.contextWindow) : '',
       modelContextWindows: profile.modelContextWindows ?? {},
+      modelContextOverrides: profile.modelContextOverrides ?? {},
       apiKey: '',
       clearApiKey: false,
       isDefault: profile.isDefault,
@@ -302,6 +335,36 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
 
   const selectedProfile = selectedId ? profiles.find((p) => p.id === selectedId) ?? null : null
   const enabledModels = useMemo(() => normalizeModelList(form.model, form.models), [form.model, form.models])
+  const enabledModelsKey = enabledModels.join('\u0000')
+
+  useEffect(() => {
+    if (!active || enabledModels.length === 0) return
+    const rawCtx = form.contextWindow.trim()
+    const parsedProfileCtx =
+      rawCtx && Number.isInteger(Number(rawCtx)) && Number(rawCtx) >= 2048 && Number(rawCtx) <= 10_000_000
+        ? Number(rawCtx)
+        : null
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void api
+        .resolveAgentContextWindows({
+          models: enabledModels,
+          contextWindow: parsedProfileCtx,
+          modelContextWindows: form.modelContextWindows,
+          modelContextOverrides: form.modelContextOverrides,
+        })
+        .then((res) => {
+          if (!cancelled) setResolvedWindows(res.resolved)
+        })
+        .catch(() => {
+          // Keep existing resolved map on transient errors.
+        })
+    }, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [active, enabledModels, enabledModelsKey, form.contextWindow, form.modelContextWindows, form.modelContextOverrides])
 
   const filteredFetchedModels = useMemo(() => {
     if (!fetchedModels) return []
@@ -318,7 +381,12 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
       baseUrl: tpl.baseUrl,
       model: tpl.model,
       models: current.models.length > 0 ? current.models : tpl.models,
+      modelContextWindows: {},
+      modelContextOverrides: {},
     }))
+    setEditingModelOverride(null)
+    setModelOverrideInput('')
+    setModelOverrideError(null)
     setFormError(null)
     setTestResult(null)
     setFetchedModels(null)
@@ -367,8 +435,73 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
       if (normalized.length <= 1) return current
       const nextList = normalized.filter((item) => item !== modelId)
       const nextPrimary = current.model.trim() === modelId ? nextList[0]! : current.model
-      return { ...current, model: nextPrimary, models: nextList }
+      const nextOverrides = { ...current.modelContextOverrides }
+      delete nextOverrides[modelId]
+      return { ...current, model: nextPrimary, models: nextList, modelContextOverrides: nextOverrides }
     })
+    if (editingModelOverride === modelId) {
+      setEditingModelOverride(null)
+      setModelOverrideInput('')
+      setModelOverrideError(null)
+    }
+  }
+
+  const handleOpenModelOverride = (modelId: string) => {
+    if (editingModelOverride === modelId) {
+      setEditingModelOverride(null)
+      setModelOverrideInput('')
+      setModelOverrideError(null)
+      return
+    }
+    const existing = form.modelContextOverrides[modelId]
+    setEditingModelOverride(modelId)
+    setModelOverrideInput(existing ? String(existing) : '')
+    setModelOverrideError(null)
+  }
+
+  const handleApplyModelOverride = () => {
+    if (!editingModelOverride) return
+    const raw = modelOverrideInput.trim()
+    if (!raw) {
+      setForm((current) => {
+        const nextOverrides = { ...current.modelContextOverrides }
+        delete nextOverrides[editingModelOverride]
+        return { ...current, modelContextOverrides: nextOverrides }
+      })
+      setEditingModelOverride(null)
+      setModelOverrideInput('')
+      setModelOverrideError(null)
+      return
+    }
+    const num = Number(raw)
+    if (!Number.isInteger(num) || num < 2048 || num > 10_000_000) {
+      setModelOverrideError('请填写 2048–10000000 之间的整数，或留空恢复自动识别。')
+      return
+    }
+    const targetModel = editingModelOverride
+    setForm((current) => ({
+      ...current,
+      modelContextOverrides: {
+        ...current.modelContextOverrides,
+        [targetModel]: num,
+      },
+    }))
+    setEditingModelOverride(null)
+    setModelOverrideInput('')
+    setModelOverrideError(null)
+  }
+
+  const handleClearModelOverride = (modelId: string) => {
+    setForm((current) => {
+      const nextOverrides = { ...current.modelContextOverrides }
+      delete nextOverrides[modelId]
+      return { ...current, modelContextOverrides: nextOverrides }
+    })
+    if (editingModelOverride === modelId) {
+      setEditingModelOverride(null)
+      setModelOverrideInput('')
+      setModelOverrideError(null)
+    }
   }
 
   const handleSetDefaultModel = (modelId: string) => {
@@ -450,6 +583,17 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
       parsedContextWindow = num
     }
 
+    const relevantModelContextWindows: Record<string, number> = {}
+    for (const modelId of finalModels) {
+      const hit = form.modelContextWindows[modelId]
+      if (typeof hit === 'number') relevantModelContextWindows[modelId] = hit
+    }
+    const relevantModelContextOverrides: Record<string, number> = {}
+    for (const modelId of finalModels) {
+      const hit = form.modelContextOverrides[modelId]
+      if (typeof hit === 'number') relevantModelContextOverrides[modelId] = hit
+    }
+
     setSaving(true)
     try {
       let savedId: string
@@ -461,7 +605,8 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
           model: cleanModel,
           models: finalModels,
           contextWindow: parsedContextWindow,
-          modelContextWindows: form.modelContextWindows,
+          modelContextWindows: relevantModelContextWindows,
+          modelContextOverrides: relevantModelContextOverrides,
           ...(form.clearApiKey
             ? { clearApiKey: true }
             : form.apiKey.trim()
@@ -478,7 +623,8 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
           model: cleanModel,
           models: finalModels,
           contextWindow: parsedContextWindow,
-          modelContextWindows: form.modelContextWindows,
+          modelContextWindows: relevantModelContextWindows,
+          modelContextOverrides: relevantModelContextOverrides,
           apiKey: form.apiKey.trim(),
           isDefault: form.isDefault,
         })
@@ -815,7 +961,13 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                   role="radio"
                   aria-checked={form.provider === 'openai-compatible'}
                   className={`agent-provider-option${form.provider === 'openai-compatible' ? ' on' : ''}`}
-                  onClick={() => setForm({ ...form, provider: 'openai-compatible' })}
+                  onClick={() =>
+                    setForm((cur) => ({
+                      ...cur,
+                      provider: 'openai-compatible',
+                      ...(cur.provider !== 'openai-compatible' ? { modelContextWindows: {} } : {}),
+                    }))
+                  }
                 >
                   <span className="agent-provider-option-title">OpenAI 兼容</span>
                   <span className="agent-provider-option-sub">OpenAI · DeepSeek · Ollama</span>
@@ -825,7 +977,13 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                   role="radio"
                   aria-checked={form.provider === 'anthropic'}
                   className={`agent-provider-option${form.provider === 'anthropic' ? ' on' : ''}`}
-                  onClick={() => setForm({ ...form, provider: 'anthropic' })}
+                  onClick={() =>
+                    setForm((cur) => ({
+                      ...cur,
+                      provider: 'anthropic',
+                      ...(cur.provider !== 'anthropic' ? { modelContextWindows: {} } : {}),
+                    }))
+                  }
                 >
                   <span className="agent-provider-option-title">Anthropic 原生</span>
                   <span className="agent-provider-option-sub">Claude Messages API</span>
@@ -840,7 +998,14 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                   type="url"
                   value={form.baseUrl}
                   placeholder="https://api.openai.com/v1"
-                  onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
+                  onChange={(event) => {
+                    const nextUrl = event.target.value
+                    setForm((cur) => ({
+                      ...cur,
+                      baseUrl: nextUrl,
+                      ...(nextUrl.trim() !== cur.baseUrl.trim() ? { modelContextWindows: {} } : {}),
+                    }))
+                  }}
                 />
               </label>
 
@@ -849,7 +1014,7 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                 <input
                   type="text"
                   value={form.model}
-                  placeholder="gpt-4.1 / claude-sonnet-4-20250514"
+                  placeholder="gpt-4.1 / claude-sonnet-4-6"
                   onChange={(event) => handlePrimaryModelChange(event.target.value)}
                 />
               </label>
@@ -888,7 +1053,7 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
             </label>
 
             <label className="panel-field">
-              <span>上下文窗口（tokens，留空自动识别）</span>
+              <span>预设默认上下文窗口（tokens，留空自动识别）</span>
               <input
                 type="number"
                 min={2048}
@@ -897,10 +1062,22 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                 inputMode="numeric"
                 aria-label="上下文窗口（tokens）"
                 data-testid="agent-context-window-input"
-                placeholder="自动识别（如 128000 / 32768），达到 80% 自动压缩"
+                placeholder="自动识别（供应商探测 → models.dev 目录 → 128K），达到 80% 自动压缩"
                 value={form.contextWindow}
                 onChange={(event) => setForm({ ...form, contextWindow: event.target.value })}
               />
+              {(() => {
+                const primaryModel = form.model.trim() || enabledModels[0] || ''
+                const resolved = primaryModel ? resolvedWindows[primaryModel] : undefined
+                if (!primaryModel || !resolved) return null
+                return (
+                  <span className="agent-context-hint" data-testid="agent-context-window-resolved">
+                    当前模型 <code>{primaryModel}</code>：{resolved.contextWindow.toLocaleString()} tokens（
+                    {CONTEXT_SOURCE_LABEL[resolved.source]}）
+                    {resolved.source === 'default' ? ' · 可点击下方模型窗口标签单独指定' : ''}
+                  </span>
+                )
+              })()}
             </label>
 
             {/* Multi-model management under the same provider & API key. See ADR 2026-11-20-agent-modes-and-multimodel. */}
@@ -927,6 +1104,15 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                 <ul className="agent-model-chips" aria-label="已启用的模型">
                   {enabledModels.map((modelId) => {
                     const isDefaultModel = modelId === form.model.trim()
+                    const resolved = resolvedWindows[modelId]
+                    const hasPerModelOverride = form.modelContextOverrides[modelId] !== undefined
+                    const isEditingThis = editingModelOverride === modelId
+                    const windowLabel = resolved
+                      ? `${formatCompactContextWindow(resolved.contextWindow)}${resolved.source === 'default' ? '?' : ''}`
+                      : null
+                    const windowTitle = resolved
+                      ? `上下文窗口：${resolved.contextWindow.toLocaleString()} tokens（${CONTEXT_SOURCE_LABEL[resolved.source]}）— 点击可为该模型单独覆盖`
+                      : '点击为该模型单独设置上下文窗口'
                     return (
                       <li key={modelId} className={`agent-model-chip${isDefaultModel ? ' is-default' : ''}`}>
                         <button
@@ -940,6 +1126,19 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                           ) : null}
                           <span>{modelId}</span>
                         </button>
+                        {windowLabel ? (
+                          <button
+                            type="button"
+                            className={`agent-model-chip-ctx${hasPerModelOverride ? ' is-override' : ''}${isEditingThis ? ' is-editing' : ''}${resolved?.source === 'default' ? ' is-default-fallback' : ''}`}
+                            data-testid={`agent-model-ctx-${modelId}`}
+                            title={windowTitle}
+                            aria-label={`${modelId} 上下文窗口 ${windowLabel}，点击单独覆盖`}
+                            aria-expanded={isEditingThis}
+                            onClick={() => handleOpenModelOverride(modelId)}
+                          >
+                            {windowLabel}
+                          </button>
+                        ) : null}
                         {enabledModels.length > 1 ? (
                           <button
                             type="button"
@@ -955,6 +1154,52 @@ export function AgentSettingsPanel({ active, onChanged, onSettingsChanged }: Age
                     )
                   })}
                 </ul>
+              ) : null}
+
+              {editingModelOverride ? (
+                <div className="agent-model-override-row" data-testid="agent-model-override-editor">
+                  <span className="agent-model-override-label" title={editingModelOverride}>
+                    单模型窗口 <code>{editingModelOverride}</code>
+                  </span>
+                  <input
+                    type="number"
+                    min={2048}
+                    max={10000000}
+                    step={1024}
+                    inputMode="numeric"
+                    aria-label={`${editingModelOverride} 单独上下文窗口（tokens）`}
+                    data-testid="agent-model-override-input"
+                    placeholder="留空自动识别"
+                    value={modelOverrideInput}
+                    onChange={(event) => {
+                      setModelOverrideError(null)
+                      setModelOverrideInput(event.target.value)
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        handleApplyModelOverride()
+                      } else if (event.key === 'Escape') {
+                        setEditingModelOverride(null)
+                        setModelOverrideError(null)
+                      }
+                    }}
+                  />
+                  <Button variant="secondary" size="sm" type="button" onClick={handleApplyModelOverride}>
+                    确定
+                  </Button>
+                  {form.modelContextOverrides[editingModelOverride] !== undefined ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      onClick={() => handleClearModelOverride(editingModelOverride)}
+                    >
+                      恢复自动
+                    </Button>
+                  ) : null}
+                  {modelOverrideError ? <p className="agent-model-override-error">{modelOverrideError}</p> : null}
+                </div>
               ) : null}
 
               <div className="agent-model-add-row">
