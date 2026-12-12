@@ -42,6 +42,11 @@ import {
 } from '../api/client'
 import { evaluateAutoApply } from '../state/agentProposal'
 import {
+  nextStickyOnScroll,
+  nextStickyOnWheel,
+  shouldAutoScrollToBottom,
+} from '../state/agentScroll'
+import {
   AGENT_TOOL_LABELS,
   appendTimelineDelta,
   applyToolEndToRunning,
@@ -523,7 +528,41 @@ export function AgentPanel({
     softStopping: boolean
   } | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  const pinToBottom = useCallback(() => {
+    stickToBottomRef.current = true
+    lastScrollTopRef.current = 0
+  }, [])
+
+  const handleBodyWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+    const el = scrollRef.current
+    if (!el) return
+    stickToBottomRef.current = nextStickyOnWheel({
+      stickToBottom: stickToBottomRef.current,
+      deltaY: event.deltaY,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    })
+  }, [])
+
+  const handleBodyScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const next = nextStickyOnScroll({
+      stickToBottom: stickToBottomRef.current,
+      lastScrollTop: lastScrollTopRef.current,
+      metrics: {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      },
+    })
+    stickToBottomRef.current = next.stickToBottom
+    lastScrollTopRef.current = next.lastScrollTop
+  }, [])
 
   // Soft-stop signals the server via POST /abort while keeping the SSE stream open briefly so
   // review mode receives the preserved partial proposal and persisted messageId; falls back to
@@ -605,6 +644,7 @@ export function AgentPanel({
 
   const loadMessages = useCallback(
     async (threadId: string) => {
+      pinToBottom()
       setMessagesLoading(true)
       setPanelError(null)
       try {
@@ -627,7 +667,7 @@ export function AgentPanel({
         setMessagesLoading(false)
       }
     },
-    [bookId, profiles, defaultApprovalMode],
+    [bookId, profiles, defaultApprovalMode, pinToBottom],
   )
 
   const loadThreads = useCallback(async () => {
@@ -664,13 +704,35 @@ export function AgentPanel({
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
+    const decision = shouldAutoScrollToBottom({
+      stickToBottom: stickToBottomRef.current,
+      lastScrollTop: lastScrollTopRef.current,
+      metrics: {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      },
+    })
+    stickToBottomRef.current = decision.stickToBottom
+    if (!decision.shouldScroll) {
+      lastScrollTopRef.current = decision.lastScrollTop
+      return
+    }
     el.scrollTop = el.scrollHeight
+    lastScrollTopRef.current = el.scrollTop
   }, [
+    activeThreadId,
+    messagesLoading,
+    profilesLoading,
+    threadsLoading,
+    profiles.length,
     messages.length,
     streaming?.content,
     streaming?.reasoning,
     streaming?.toolCalls.length,
     streaming?.runningTools.length,
+    streaming?.proposal?.files.length,
+    streaming?.compactionNotice,
   ])
 
   // Sync proposal status changes triggered from the main-canvas ProposalReviewPane.
@@ -720,6 +782,7 @@ export function AgentPanel({
       setThreads((current) => [res.thread, ...current])
       setActiveThreadId(res.thread.id)
       setApprovalMode(res.thread.approvalMode)
+      pinToBottom()
       setMessages([])
       return res.thread
     } catch {
@@ -904,6 +967,7 @@ export function AgentPanel({
     }
 
     setInput('')
+    pinToBottom()
     setMessages((current) => [...current, optimisticUser])
 
     const controller = new AbortController()
@@ -1120,6 +1184,7 @@ export function AgentPanel({
     }
 
     const liveKey = messageId
+    pinToBottom()
     const draft: StreamingState = {
       liveKey,
       approvalMode: effectiveMode,
@@ -1614,7 +1679,12 @@ export function AgentPanel({
         </div>
       ) : (
         <>
-          <div className="agent-body" ref={scrollRef}>
+          <div
+            className="agent-body"
+            ref={scrollRef}
+            onScroll={handleBodyScroll}
+            onWheel={handleBodyWheel}
+          >
             {messagesLoading ? (
               <div className="agent-loading-bubbles" aria-busy="true" aria-label="正在载入消息">
                 <div className="agent-skeleton-bubble is-user">

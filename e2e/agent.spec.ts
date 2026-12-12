@@ -48,10 +48,15 @@ let mode:
   | 'continuity-t3'
   | 'live-stream'
   | 'live-soft-stop'
-  | 'quote-review' = 'proofread'
+  | 'quote-review'
+  | 'stream-scroll-unlock' = 'proofread'
 let turnStep = 0
 let releaseSecondReasoning: (() => void) | null = null
 let secondReasoningFlushed: (() => void) | null = null
+let scrollStreamReady: (() => void) | null = null
+let releaseScrollChunk2: (() => void) | null = null
+let scrollChunk2Flushed: (() => void) | null = null
+let releaseScrollFinish: (() => void) | null = null
 let releaseLiveStep2: (() => void) | null = null
 let liveStep2Entered: (() => void) | null = null
 let releaseLiveStep3: (() => void) | null = null
@@ -648,6 +653,131 @@ test.beforeAll(async () => {
               {
                 index: 0,
                 delta: { content: '双阶段推理完成：第一章结构正常。' },
+                finish_reason: 'stop',
+              },
+            ],
+          })}\n\n`,
+        )
+        res.write('data: [DONE]\n\n')
+        res.end()
+        return
+      }
+
+      if (mode === 'stream-scroll-unlock') {
+        turnStep += 1
+        if (turnStep === 1) {
+          const toolCalls = Array.from({ length: 14 }, (_, idx) => ({
+            index: idx,
+            id: `call_scroll_${idx}`,
+            type: 'function',
+            function: {
+              name: 'list_files',
+              arguments: '{}',
+            },
+          }))
+          writeOpenAiSse(res, [
+            {
+              id: 'ssu-1',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: lastModelSeen || 'mock-reasoner',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    reasoning_content: '第一轮长思考：检查目录结构并批量扫描所有文件。',
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: 'ssu-1',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: lastModelSeen || 'mock-reasoner',
+              choices: [
+                {
+                  index: 0,
+                  delta: { tool_calls: toolCalls },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: 'ssu-1',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: lastModelSeen || 'mock-reasoner',
+              choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            },
+          ])
+          return
+        }
+
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'ssu-2',
+            object: 'chat.completion.chunk',
+            created: 1,
+            model: lastModelSeen || 'mock-reasoner',
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  reasoning_content: '第二轮初始思考片段。\n',
+                },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+        )
+        scrollStreamReady?.()
+        await new Promise<void>((resolve) => {
+          releaseScrollChunk2 = resolve
+        })
+
+        for (let i = 1; i <= 6; i += 1) {
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'ssu-2',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: lastModelSeen || 'mock-reasoner',
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    reasoning_content: `持续流式思考增量 ${i}：${'内容'.repeat(30)}\n`,
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+          )
+        }
+        scrollChunk2Flushed?.()
+        await new Promise<void>((resolve) => {
+          releaseScrollFinish = resolve
+        })
+
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'ssu-2',
+            object: 'chat.completion.chunk',
+            created: 1,
+            model: lastModelSeen || 'mock-reasoner',
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  content: Array.from({ length: 12 }, (_, i) => `最终结论第 ${i + 1} 段：滚动跟随验证完毕。`).join(
+                    '\n\n',
+                  ),
+                },
                 finish_reason: 'stop',
               },
             ],
@@ -1649,4 +1779,92 @@ test('structure-aware quote review coalesces wrappers, renders inline quote typo
   await expect(reviewPane).toBeHidden()
   await expect(page.locator('.cm-content')).toContainText('已有引文正字示例')
   await expect(page.locator('.cm-content')).not.toContainText('<blockquote>\n<p>待包裹引文一</p>')
+})
+
+test('user can scroll up freely with mouse wheel after expanding live process drawer during streaming', async ({
+  page,
+}) => {
+  const bookId = await seedBook()
+  await resetAgentState()
+
+  await login(page)
+  await expectLoggedIn(page)
+  await page.goto(`/books/${bookId}`)
+  await page.waitForSelector('.cm-content')
+
+  await page.getByRole('button', { name: '助手' }).click()
+  await page.getByRole('button', { name: '配置模型预设' }).click()
+  const dialog = page.getByRole('dialog', { name: '应用设置' })
+  await dialog.getByLabel('预设名称').fill('滚轮解锁测试')
+  await dialog.getByLabel('Base URL').fill(`${mockUrl}/v1`)
+  await dialog.getByLabel('模型名称').fill('mock-reasoner')
+  await dialog.getByRole('button', { name: '添加预设' }).click()
+  await expect(dialog.getByText('预设已保存')).toBeVisible()
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+
+  mode = 'stream-scroll-unlock'
+  turnStep = 0
+  releaseScrollChunk2 = null
+  releaseScrollFinish = null
+  const ready = new Promise<void>((resolve) => {
+    scrollStreamReady = resolve
+  })
+  const chunk2Flushed = new Promise<void>((resolve) => {
+    scrollChunk2Flushed = resolve
+  })
+
+  await page.getByLabel('向助手输入指令').fill('请详细扫描全书结构并列出过程')
+  await page.getByRole('button', { name: '发送' }).click()
+  await ready
+
+  const liveDrawer = page.locator('.agent-turn.is-streaming').getByTestId('agent-process-drawer')
+  await expect(liveDrawer.getByTestId('agent-process-toggle')).toBeVisible()
+  await liveDrawer.getByTestId('agent-process-toggle').click()
+  await expect(liveDrawer.getByTestId('agent-process-tool')).toHaveCount(14)
+
+  const body = page.locator('.agent-body')
+  // Scroll to bottom first so the container is pinned with real scrollable overflow above
+  const initialMetrics = await body.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }
+  })
+  expect(initialMetrics.scrollHeight).toBeGreaterThan(initialMetrics.clientHeight + 100)
+  expect(initialMetrics.scrollTop).toBeGreaterThan(100)
+
+  // Wheel upward on the top area of .agent-body (outside the inner reasoning box)
+  const box = await body.boundingBox()
+  expect(box).not.toBeNull()
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + 40)
+  await page.mouse.wheel(0, -320)
+
+  await expect
+    .poll(() => body.evaluate((el) => el.scrollTop))
+    .toBeLessThan(initialMetrics.scrollTop - 100)
+  const scrolledUpTop = await body.evaluate((el) => el.scrollTop)
+
+  // Release rapid streaming reasoning chunks while scrolled up: scrollTop must NOT snap back down!
+  releaseScrollChunk2?.()
+  await chunk2Flushed
+  await expect(liveDrawer.getByTestId('agent-process-reasoning').last()).toContainText('持续流式思考增量 6')
+
+  const afterChunks = await body.evaluate((el) => ({
+    scrollTop: el.scrollTop,
+    distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+  }))
+  expect(afterChunks.scrollTop).toBeLessThanOrEqual(scrolledUpTop + 10)
+  expect(afterChunks.distanceFromBottom).toBeGreaterThan(100)
+
+  // Scroll back down to the bottom -> auto-follow should resume for the final streamed answer
+  await body.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+  })
+  await expect
+    .poll(() => body.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight))
+    .toBeLessThanOrEqual(2)
+
+  releaseScrollFinish?.()
+  await expect(page.getByTestId('agent-assistant-reply')).toContainText('最终结论第 12 段')
+  await expect
+    .poll(() => body.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight))
+    .toBeLessThanOrEqual(24)
 })
