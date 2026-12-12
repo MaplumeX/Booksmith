@@ -84,6 +84,26 @@ export type AgentTimelineItem =
       summary: string
     }
 
+export type AgentContextWindowSource =
+  | 'model_override'
+  | 'override'
+  | 'provider'
+  | 'catalog'
+  | 'default'
+
+export interface AgentResolvedContextWindow {
+  contextWindow: number
+  source: AgentContextWindowSource
+}
+
+export interface AgentModelCatalogStatus {
+  source: 'snapshot' | 'remote'
+  modelCount: number
+  updatedAt: string
+  lastRefreshAttemptAt: string | null
+  lastRefreshError: string | null
+}
+
 export interface AgentProfileDto {
   id: string
   name: string
@@ -93,6 +113,8 @@ export interface AgentProfileDto {
   models: string[]
   contextWindow: number | null
   modelContextWindows: Record<string, number>
+  modelContextOverrides: Record<string, number>
+  resolvedContextWindows: Record<string, AgentResolvedContextWindow>
   hasApiKey: boolean
   apiKeyLast4: string | null
   isDefault: boolean
@@ -107,6 +129,7 @@ export interface AgentProfileCreateInput {
   models?: string[]
   contextWindow?: number | null
   modelContextWindows?: Record<string, number>
+  modelContextOverrides?: Record<string, number>
   apiKey?: string
   isDefault?: boolean
 }
@@ -119,6 +142,7 @@ export interface AgentProfileUpdateInput {
   models?: string[]
   contextWindow?: number | null
   modelContextWindows?: Record<string, number>
+  modelContextOverrides?: Record<string, number>
   apiKey?: string
   clearApiKey?: boolean
   isDefault?: boolean
@@ -479,6 +503,21 @@ export const api = {
     apiKey?: string
   }) =>
     request<AgentProviderModelsResult>('/agent/profiles/models', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    }),
+
+  resolveAgentContextWindows: (input: {
+    models: string[]
+    contextWindow?: number | null
+    modelContextWindows?: Record<string, number>
+    modelContextOverrides?: Record<string, number>
+  }) =>
+    request<{
+      resolved: Record<string, AgentResolvedContextWindow>
+      catalog: AgentModelCatalogStatus
+    }>('/agent/context-window/resolve', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(input),

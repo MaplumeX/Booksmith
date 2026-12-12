@@ -71,6 +71,13 @@
       "when": 1795273532880,
       "tag": "0009_sharp_ravenous",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797064147442,
+      "tag": "0010_mysterious_white_queen",
+      "breakpoints": true
     }
   ]
 }

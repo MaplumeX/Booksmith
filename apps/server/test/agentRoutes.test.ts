@@ -1367,4 +1367,91 @@ describe('agent REST & SSE routes', () => {
     const latestAssistant = threadAfter.messages.at(-1)!
     expect(latestAssistant.compactionNotice?.summary).toContain('【持久化摘要】')
   })
+
+  it('persists per-model context overrides, resolves live windows via models.dev catalog, and clears stale provider windows on endpoint switch', async () => {
+    const loginA = await fetch(`${appUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: emailA, password: 'strong-password-123' }),
+    })
+    const cookieA = (loginA.headers.getSetCookie?.()[0] ?? '').split(';')[0]!
+
+    const createRes = await fetch(`${appUrl}/api/agent/profiles`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: cookieA },
+      body: JSON.stringify({
+        name: 'Multi-window Profile',
+        provider: 'openai-compatible',
+        baseUrl: `${mockUrl}/v1`,
+        model: 'gpt-4.1',
+        models: ['gpt-4.1', 'custom/relay-model', 'unknown-alias'],
+        modelContextWindows: { 'custom/relay-model': 65536 },
+        modelContextOverrides: { 'unknown-alias': 24576 },
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const created = (await createRes.json()) as {
+      profile: {
+        id: string
+        modelContextWindows: Record<string, number>
+        modelContextOverrides: Record<string, number>
+        resolvedContextWindows: Record<string, { contextWindow: number; source: string }>
+      }
+    }
+    expect(created.profile.modelContextOverrides).toEqual({ 'unknown-alias': 24576 })
+    expect(created.profile.resolvedContextWindows['gpt-4.1']?.source).toBe('catalog')
+    expect(created.profile.resolvedContextWindows['gpt-4.1']?.contextWindow).toBeGreaterThanOrEqual(1_000_000)
+    expect(created.profile.resolvedContextWindows['custom/relay-model']).toEqual({
+      contextWindow: 65536,
+      source: 'provider',
+    })
+    expect(created.profile.resolvedContextWindows['unknown-alias']).toEqual({
+      contextWindow: 24576,
+      source: 'model_override',
+    })
+
+    // Live resolve endpoint supports draft previews before saving
+    const resolveRes = await fetch(`${appUrl}/api/agent/context-window/resolve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: cookieA },
+      body: JSON.stringify({
+        models: ['claude-sonnet-4-6', 'custom/relay-model', 'brand-new-alias'],
+        modelContextWindows: { 'custom/relay-model': 32768 },
+        modelContextOverrides: { 'brand-new-alias': 16384 },
+      }),
+    })
+    expect(resolveRes.status).toBe(200)
+    const resolveBody = (await resolveRes.json()) as {
+      resolved: Record<string, { contextWindow: number; source: string }>
+      catalog: { modelCount: number }
+    }
+    expect(resolveBody.catalog.modelCount).toBeGreaterThan(500)
+    expect(resolveBody.resolved['claude-sonnet-4-6']?.source).toBe('catalog')
+    expect(resolveBody.resolved['custom/relay-model']).toEqual({ contextWindow: 32768, source: 'provider' })
+    expect(resolveBody.resolved['brand-new-alias']).toEqual({ contextWindow: 16384, source: 'model_override' })
+
+    // Switching baseUrl without supplying fresh modelContextWindows clears stale provider metadata
+    // while keeping explicit per-model user overrides intact.
+    const patchRes = await fetch(`${appUrl}/api/agent/profiles/${created.profile.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: cookieA },
+      body: JSON.stringify({
+        baseUrl: `${mockUrl}/other-endpoint/v1`,
+      }),
+    })
+    expect(patchRes.status).toBe(200)
+    const patched = (await patchRes.json()) as {
+      profile: {
+        modelContextWindows: Record<string, number>
+        modelContextOverrides: Record<string, number>
+        resolvedContextWindows: Record<string, { contextWindow: number; source: string }>
+      }
+    }
+    expect(patched.profile.modelContextWindows).toEqual({})
+    expect(patched.profile.modelContextOverrides).toEqual({ 'unknown-alias': 24576 })
+    expect(patched.profile.resolvedContextWindows['custom/relay-model']).toEqual({
+      contextWindow: 128000,
+      source: 'default',
+    })
+  })
 })

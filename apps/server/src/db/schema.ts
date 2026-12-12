@@ -106,6 +106,7 @@ export const agentProfiles = pgTable(
     modelsJson: text('models_json'),
     contextWindow: integer('context_window'),
     modelContextWindowsJson: text('model_context_windows_json'),
+    modelContextOverridesJson: text('model_context_overrides_json'),
     apiKeyCiphertext: text('api_key_ciphertext'),
     apiKeyLast4: text('api_key_last4'),
     isDefault: boolean('is_default').notNull().default(false),

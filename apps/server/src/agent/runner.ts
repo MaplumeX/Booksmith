@@ -16,9 +16,11 @@ import { z } from 'zod'
 import {
   AUTO_COMPACT_RATIO,
   DEFAULT_CONTEXT_WINDOW,
+  MIN_CONTEXT_WINDOW,
   estimateMessageTokens,
   estimatePromptTokens,
   estimateTextTokens,
+  parseContextWindowExceededError,
 } from './contextWindow'
 import { nodeCheckXml, nodeXmlCodec } from './nodeXmlCodec'
 import { classifyProviderError, createLanguageModel, type ResolvedProviderConfig } from './providers'
@@ -211,6 +213,8 @@ export interface RunAgentTurnResult {
     inputTokens: number
     contextWindow: number
   }
+  /** Set when an upstream context-overflow error disclosed the provider's real context limit. */
+  learnedContextWindow?: number
   stopped: boolean
   error: { code: string; message: string } | null
 }
@@ -1685,7 +1689,8 @@ function appendTimelineDelta(steps: AgentStepRecord[], type: 'reasoning' | 'text
 export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAgentTurnResult> {
   const emit = options.onEvent ?? (() => {})
   const approvalMode: AgentApprovalMode = options.approvalMode ?? 'review'
-  const contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW
+  let contextWindow = options.contextWindow ?? DEFAULT_CONTEXT_WINDOW
+  let learnedContextWindow: number | undefined
   const workspace = AgentWorkspace.fromArchive(options.archive, {
     codec: nodeXmlCodec,
     checkXml: nodeCheckXml,
@@ -1817,14 +1822,23 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
         ? Math.max(estimatedAfterFold, options.previousInputTokens - foldedSavings + currentUserTokens)
         : estimatedAfterFold
 
-    const compactThreshold = Math.floor(contextWindow * AUTO_COMPACT_RATIO)
     let activePrefix = existingPrefix
     let activeHistoryMsgs = foldedHistoryMsgs
 
-    // Tier 2: when still >= 80% of context window, auto-compact older turns via the active model
-    // (gracefully degrading to turn-aligned trimming if compaction fails). See ADR 2026-11-21-agent-session-continuity.
-    if (calibratedTokens >= compactThreshold && logicalTurns.length > 0) {
-      const tailBudget = Math.max(512, Math.floor(contextWindow * COMPACTION_TARGET_TAIL_RATIO))
+    // Tier 2: when still >= 80% of context window (or recovering from an upstream context-overflow error),
+    // auto-compact older turns via the active model (gracefully degrading to turn-aligned trimming if compaction fails).
+    // See ADR 2026-11-21-agent-session-continuity and ADR 2026-12-12-dynamic-model-context-window-catalog.
+    const compactTurnsForBudget = async (
+      targetWindow: number,
+      beforeTokens: number,
+      force = false,
+    ): Promise<boolean> => {
+      const compactThreshold = Math.floor(targetWindow * AUTO_COMPACT_RATIO)
+      if ((!force && beforeTokens < compactThreshold) || logicalTurns.length === 0) {
+        return false
+      }
+
+      const tailBudget = Math.max(512, Math.floor(targetWindow * COMPACTION_TARGET_TAIL_RATIO))
       let tailTokens = currentUserTokens
       let keepFromIndex = logicalTurns.length
 
@@ -1853,161 +1867,207 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
 
       const turnsToCompact = logicalTurns.slice(0, keepFromIndex)
       const remainingTurns = logicalTurns.slice(keepFromIndex)
+      if (turnsToCompact.length === 0) return false
 
-      if (turnsToCompact.length > 0) {
-        const compactedMessageCount = turnsToCompact.reduce((sum, g) => sum + g.messageCount, 0)
-        const compactedUpToMessageId =
-          [...turnsToCompact].reverse().find((g) => g.lastMessageId)?.lastMessageId ?? null
+      const compactedMessageCount = turnsToCompact.reduce((sum, g) => sum + g.messageCount, 0)
+      const compactedUpToMessageId =
+        [...turnsToCompact].reverse().find((g) => g.lastMessageId)?.lastMessageId ?? null
 
-        let summaryText: string | null = null
-        let degraded = false
-        try {
-          const transcript = buildCompactionTranscript(options.compactionSummary, turnsToCompact, pendingState)
-          const timeoutSignal = AbortSignal.timeout(COMPACTION_TIMEOUT_MS)
-          const combinedSignal = options.abortSignal
-            ? AbortSignal.any([options.abortSignal, timeoutSignal])
-            : timeoutSignal
-          const compactRes = await generateText({
-            model,
-            system: COMPACTION_SYSTEM_PROMPT,
-            prompt: transcript,
-            maxOutputTokens: Math.min(2048, Math.max(512, Math.floor(contextWindow * 0.2))),
-            maxRetries: 0,
-            abortSignal: combinedSignal,
-          })
-          const candidate = compactRes.text.trim()
-          if (candidate) summaryText = candidate
-          else degraded = true
-        } catch (compactError) {
-          if (options.abortSignal?.aborted) throw compactError
-          degraded = true
-        }
-
-        if (summaryText) {
-          activePrefix = buildCompactionPrefixMessages(summaryText)
-          activeHistoryMsgs = renderLogicalTurnsToMessages(remainingTurns, {
-            foldOlderThanLastN: RECENT_FULL_TOOL_TURNS,
-            pendingState,
-          })
-          const afterTokens = estimatePromptTokens({
-            system: systemPrompt,
-            messages: [...activePrefix, ...activeHistoryMsgs, currentUserMsg],
-            includeToolsOverhead,
-          })
-          const notice: CompactionNotice = {
-            compactedMessageCount,
-            beforeTokens: calibratedTokens,
-            afterTokens,
-            contextWindow,
-            summary: summaryText,
-          }
-          compactionResult = { summary: summaryText, compactedUpToMessageId, notice }
-          emit({ type: 'compacted', notice })
-        } else {
-          // Graceful fallback: drop oldest logical turns until under 80% without failing the turn.
-          let trimmedTurns = remainingTurns
-          while (trimmedTurns.length > 0) {
-            const candidateMsgs = renderLogicalTurnsToMessages(trimmedTurns, {
-              foldOlderThanLastN: RECENT_FULL_TOOL_TURNS,
-              pendingState,
-            })
-            const est = estimatePromptTokens({
-              system: systemPrompt,
-              messages: [...existingPrefix, ...candidateMsgs, currentUserMsg],
-              includeToolsOverhead,
-            })
-            if (est < compactThreshold) break
-            trimmedTurns = trimmedTurns.slice(1)
-          }
-          activePrefix = existingPrefix
-          activeHistoryMsgs = renderLogicalTurnsToMessages(trimmedTurns, {
-            foldOlderThanLastN: RECENT_FULL_TOOL_TURNS,
-            pendingState,
-          })
-          const afterTokens = estimatePromptTokens({
-            system: systemPrompt,
-            messages: [...activePrefix, ...activeHistoryMsgs, currentUserMsg],
-            includeToolsOverhead,
-          })
-          const droppedCount =
-            logicalTurns.reduce((sum, g) => sum + g.messageCount, 0) -
-            trimmedTurns.reduce((sum, g) => sum + g.messageCount, 0)
-          if (droppedCount > 0) {
-            const notice: CompactionNotice = {
-              compactedMessageCount: droppedCount,
-              beforeTokens: calibratedTokens,
-              afterTokens,
-              contextWindow,
-              summary: '自动摘要服务暂时不可用，已按完整回合裁剪最旧上下文以继续对话。',
-              degraded: true,
-            }
-            compactionResult = { summary: options.compactionSummary ?? null, compactedUpToMessageId: null, notice }
-            emit({ type: 'compacted', notice })
-          }
-        }
+      let summaryText: string | null = null
+      try {
+        const transcript = buildCompactionTranscript(options.compactionSummary, turnsToCompact, pendingState)
+        const timeoutSignal = AbortSignal.timeout(COMPACTION_TIMEOUT_MS)
+        const combinedSignal = options.abortSignal
+          ? AbortSignal.any([options.abortSignal, timeoutSignal])
+          : timeoutSignal
+        const compactRes = await generateText({
+          model,
+          system: COMPACTION_SYSTEM_PROMPT,
+          prompt: transcript,
+          maxOutputTokens: Math.min(2048, Math.max(512, Math.floor(targetWindow * 0.2))),
+          maxRetries: 0,
+          abortSignal: combinedSignal,
+        })
+        const candidate = compactRes.text.trim()
+        if (candidate) summaryText = candidate
+      } catch (compactError) {
+        if (options.abortSignal?.aborted) throw compactError
       }
+
+      if (summaryText) {
+        activePrefix = buildCompactionPrefixMessages(summaryText)
+        activeHistoryMsgs = renderLogicalTurnsToMessages(remainingTurns, {
+          foldOlderThanLastN: RECENT_FULL_TOOL_TURNS,
+          pendingState,
+        })
+        const afterTokens = estimatePromptTokens({
+          system: systemPrompt,
+          messages: [...activePrefix, ...activeHistoryMsgs, currentUserMsg],
+          includeToolsOverhead,
+        })
+        const notice: CompactionNotice = {
+          compactedMessageCount,
+          beforeTokens,
+          afterTokens,
+          contextWindow: targetWindow,
+          summary: summaryText,
+        }
+        compactionResult = { summary: summaryText, compactedUpToMessageId, notice }
+        emit({ type: 'compacted', notice })
+        return true
+      }
+
+      // Graceful fallback: drop oldest logical turns until under 80% without failing the turn.
+      let trimmedTurns = remainingTurns
+      while (trimmedTurns.length > 0) {
+        const candidateMsgs = renderLogicalTurnsToMessages(trimmedTurns, {
+          foldOlderThanLastN: RECENT_FULL_TOOL_TURNS,
+          pendingState,
+        })
+        const est = estimatePromptTokens({
+          system: systemPrompt,
+          messages: [...existingPrefix, ...candidateMsgs, currentUserMsg],
+          includeToolsOverhead,
+        })
+        if (est < compactThreshold) break
+        trimmedTurns = trimmedTurns.slice(1)
+      }
+      activePrefix = existingPrefix
+      activeHistoryMsgs = renderLogicalTurnsToMessages(trimmedTurns, {
+        foldOlderThanLastN: RECENT_FULL_TOOL_TURNS,
+        pendingState,
+      })
+      const afterTokens = estimatePromptTokens({
+        system: systemPrompt,
+        messages: [...activePrefix, ...activeHistoryMsgs, currentUserMsg],
+        includeToolsOverhead,
+      })
+      const droppedCount =
+        logicalTurns.reduce((sum, g) => sum + g.messageCount, 0) -
+        trimmedTurns.reduce((sum, g) => sum + g.messageCount, 0)
+      if (droppedCount > 0) {
+        const notice: CompactionNotice = {
+          compactedMessageCount: droppedCount,
+          beforeTokens,
+          afterTokens,
+          contextWindow: targetWindow,
+          summary: '自动摘要服务暂时不可用，已按完整回合裁剪最旧上下文以继续对话。',
+          degraded: true,
+        }
+        compactionResult = { summary: options.compactionSummary ?? null, compactedUpToMessageId: null, notice }
+        emit({ type: 'compacted', notice })
+        return true
+      }
+      return false
     }
 
-    const messages: ModelMessage[] = [...activePrefix, ...activeHistoryMsgs]
-    if (messages.length > 0 && messages[messages.length - 1]!.role === 'user') {
-      messages.push({ role: 'assistant', content: '（上一轮未生成文本回复）' })
-    }
-    messages.push(currentUserMsg)
+    await compactTurnsForBudget(contextWindow, calibratedTokens, false)
 
-    const initialEstimatedTokens = estimatePromptTokens({
+    const assembleMessages = (): ModelMessage[] => {
+      const assembled: ModelMessage[] = [...activePrefix, ...activeHistoryMsgs]
+      if (assembled.length > 0 && assembled[assembled.length - 1]!.role === 'user') {
+        assembled.push({ role: 'assistant', content: '（上一轮未生成文本回复）' })
+      }
+      assembled.push(currentUserMsg)
+      return assembled
+    }
+
+    let messages = assembleMessages()
+    let initialEstimatedTokens = estimatePromptTokens({
       system: systemPrompt,
       messages,
       includeToolsOverhead,
     })
 
     const maxSteps = normalizeMaxToolSteps(options.maxSteps)
-    const stepMetaByCallId = new Map<string, { argsSummary: string; summary: string }>()
-    const result = streamText({
-      model,
-      system: systemPrompt,
-      messages,
-      tools: buildSdkTools(
-        workspace,
-        toolCalls,
-        steps,
-        emit,
-        approvalMode,
-        options.abortSignal,
-        handleWriteSuccess,
-        {
-          archive: options.archive,
-          loadBinary: options.loadBinary,
+    const runStreamPass = async (passMessages: ModelMessage[]): Promise<void> => {
+      const stepMetaByCallId = new Map<string, { argsSummary: string; summary: string }>()
+      const result = streamText({
+        model,
+        system: systemPrompt,
+        messages: passMessages,
+        tools: buildSdkTools(
+          workspace,
+          toolCalls,
+          steps,
+          emit,
+          approvalMode,
+          options.abortSignal,
+          handleWriteSuccess,
+          {
+            archive: options.archive,
+            loadBinary: options.loadBinary,
+          },
+          stepMetaByCallId,
+        ),
+        stopWhen: maxSteps > 0 ? stepCountIs(maxSteps) : () => false,
+        prepareStep: ({ messages: stepMessages, stepNumber }) => {
+          if (stepNumber < 2) return undefined
+          const pruned = pruneInTurnStepMessages(stepMessages, contextWindow, systemPrompt, stepMetaByCallId)
+          return pruned === stepMessages ? undefined : { messages: pruned }
         },
-        stepMetaByCallId,
-      ),
-      stopWhen: maxSteps > 0 ? stepCountIs(maxSteps) : () => false,
-      prepareStep: ({ messages: stepMessages, stepNumber }) => {
-        if (stepNumber < 2) return undefined
-        const pruned = pruneInTurnStepMessages(stepMessages, contextWindow, systemPrompt, stepMetaByCallId)
-        return pruned === stepMessages ? undefined : { messages: pruned }
-      },
-      abortSignal: options.abortSignal,
-    })
+        abortSignal: options.abortSignal,
+      })
 
-    for await (const part of result.fullStream) {
-      if (options.abortSignal?.aborted || part.type === 'abort') break
-      if (part.type === 'reasoning-delta') {
-        reasoning += part.text
-        appendTimelineDelta(steps, 'reasoning', part.text)
-        emit({ type: 'reasoning_delta', text: part.text })
-      } else if (part.type === 'text-delta') {
-        content += part.text
-        appendTimelineDelta(steps, 'text', part.text)
-        emit({ type: 'text_delta', text: part.text })
-      } else if (part.type === 'finish-step') {
-        const stepInput = part.usage?.inputTokens
-        if (typeof stepInput === 'number' && Number.isFinite(stepInput) && stepInput > 0) {
-          reportedInputTokens = stepInput
-          emit({ type: 'usage', inputTokens: reportedInputTokens, contextWindow })
+      for await (const part of result.fullStream) {
+        if (options.abortSignal?.aborted || part.type === 'abort') break
+        if (part.type === 'reasoning-delta') {
+          reasoning += part.text
+          appendTimelineDelta(steps, 'reasoning', part.text)
+          emit({ type: 'reasoning_delta', text: part.text })
+        } else if (part.type === 'text-delta') {
+          content += part.text
+          appendTimelineDelta(steps, 'text', part.text)
+          emit({ type: 'text_delta', text: part.text })
+        } else if (part.type === 'finish-step') {
+          const stepInput = part.usage?.inputTokens
+          if (typeof stepInput === 'number' && Number.isFinite(stepInput) && stepInput > 0) {
+            reportedInputTokens = stepInput
+            emit({ type: 'usage', inputTokens: reportedInputTokens, contextWindow })
+          }
+        } else if (part.type === 'error') {
+          throw part.error
         }
-      } else if (part.type === 'error') {
-        throw part.error
       }
+    }
+
+    try {
+      await runStreamPass(messages)
+    } catch (streamError) {
+      if (options.abortSignal?.aborted) throw streamError
+      const overflow = parseContextWindowExceededError(streamError)
+      const hasEmittedOutput = Boolean(content || reasoning || toolCalls.length > 0)
+      if (!overflow.isContextOverflow || hasEmittedOutput) {
+        throw streamError
+      }
+
+      if (overflow.maxContextTokens !== null) {
+        learnedContextWindow = overflow.maxContextTokens
+        contextWindow = overflow.maxContextTokens
+      } else {
+        const basis = overflow.requestedTokens && overflow.requestedTokens > MIN_CONTEXT_WINDOW
+          ? overflow.requestedTokens
+          : Math.min(contextWindow, initialEstimatedTokens)
+        contextWindow = Math.max(MIN_CONTEXT_WINDOW, Math.floor(basis * 0.75))
+      }
+
+      const observedTokens = Math.max(
+        overflow.requestedTokens ?? 0,
+        initialEstimatedTokens,
+        Math.floor(contextWindow * AUTO_COMPACT_RATIO),
+      )
+      const didCompact = await compactTurnsForBudget(contextWindow, observedTokens, true)
+      if (!didCompact) {
+        throw streamError
+      }
+
+      messages = assembleMessages()
+      initialEstimatedTokens = estimatePromptTokens({
+        system: systemPrompt,
+        messages,
+        includeToolsOverhead,
+      })
+      await runStreamPass(messages)
     }
 
     const finalInputTokens =
@@ -2035,6 +2095,7 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
         supersededProposalMessageId,
         compaction: compactionResult,
         usage: { inputTokens: finalInputTokens, contextWindow },
+        ...(learnedContextWindow ? { learnedContextWindow } : {}),
         stopped: true,
         error: null,
       }
@@ -2051,6 +2112,7 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
       supersededProposalMessageId,
       compaction: compactionResult,
       usage: { inputTokens: finalInputTokens, contextWindow },
+      ...(learnedContextWindow ? { learnedContextWindow } : {}),
       stopped: false,
       error: null,
     }
@@ -2067,6 +2129,7 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
         supersededProposalMessageId,
         compaction: compactionResult,
         usage: { inputTokens: reportedInputTokens, contextWindow },
+        ...(learnedContextWindow ? { learnedContextWindow } : {}),
         stopped: true,
         error: null,
       }
@@ -2082,6 +2145,7 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<RunAge
       supersededProposalMessageId: null,
       compaction: compactionResult,
       usage: { inputTokens: reportedInputTokens, contextWindow },
+      ...(learnedContextWindow ? { learnedContextWindow } : {}),
       stopped: false,
       error: classified,
     }

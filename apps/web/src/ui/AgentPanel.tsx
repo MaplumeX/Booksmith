@@ -1429,20 +1429,34 @@ export function AgentPanel({
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? null
   const selectedProfile = profiles.find((p) => p.id === selectedProfileId) ?? profiles[0] ?? null
   const activeModelName = selectedModel || selectedProfile?.model || ''
+  const activeResolvedWindow = selectedProfile?.resolvedContextWindows?.[activeModelName] ?? null
   const selectedEncoded = selectedProfile ? encodeModelChoice(selectedProfile.id, activeModelName) : ''
   const approvalMeta = APPROVAL_META[approvalMode]
   const ApprovalIcon = approvalMeta.icon
   const hasSelection = Boolean(selectionText.trim())
   const showContextStrip = Boolean(activePath || hasSelection)
+  const effectiveContextWindow = activeResolvedWindow?.contextWindow ?? activeThread?.lastContextWindow ?? null
   const liveUsage =
     streaming?.usage ??
-    (activeThread?.lastInputTokens && activeThread?.lastContextWindow
-      ? { inputTokens: activeThread.lastInputTokens, contextWindow: activeThread.lastContextWindow }
+    (activeThread?.lastInputTokens && effectiveContextWindow
+      ? { inputTokens: activeThread.lastInputTokens, contextWindow: effectiveContextWindow }
       : null)
   const contextUsagePct =
     liveUsage && liveUsage.contextWindow > 0
       ? Math.min(100, Math.max(1, Math.round((liveUsage.inputTokens / liveUsage.contextWindow) * 100)))
       : null
+  const contextSourceLabel =
+    activeResolvedWindow?.source === 'model_override'
+      ? '单模型覆盖'
+      : activeResolvedWindow?.source === 'override'
+        ? '预设覆盖'
+        : activeResolvedWindow?.source === 'provider'
+          ? '供应商探测'
+          : activeResolvedWindow?.source === 'catalog'
+            ? 'models.dev 目录'
+            : activeResolvedWindow?.source === 'default'
+              ? '默认 128K'
+              : null
 
   return (
     <div className="agent-panel">
@@ -2208,7 +2222,7 @@ export function AgentPanel({
                     <span
                       className={`agent-context-usage${contextUsagePct >= 70 ? ' is-warn' : ''}`}
                       data-testid="agent-context-usage"
-                      title={`上下文已用约 ${formatCompactTokens(liveUsage.inputTokens)} / ${formatCompactTokens(liveUsage.contextWindow)} tokens（达到 80% 时自动压缩）`}
+                      title={`上下文已用约 ${formatCompactTokens(liveUsage.inputTokens)} / ${formatCompactTokens(liveUsage.contextWindow)} tokens${contextSourceLabel ? `（${contextSourceLabel} · 达到 80% 时自动压缩）` : '（达到 80% 时自动压缩）'}`}
                       aria-label={`上下文占用 ${contextUsagePct}%`}
                     >
                       {contextUsagePct}%
