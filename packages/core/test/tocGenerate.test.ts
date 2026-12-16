@@ -173,9 +173,133 @@ describe('scanBookHeadings & generateTocFromHeadings', () => {
       mode: 'append_missing',
       existingEntries: existing,
     })
+    expect(generated.addedCount).toBe(2)
+    expect(generated.entries).toHaveLength(1)
     expect(generated.entries[0]?.label).toBe('自定义第一章')
     expect(generated.entries[0]?.rawHtml).toContain('<math')
-    expect(generated.entries.slice(1).map((e) => e.label)).toEqual(['第一节 背景', '第二章 进阶'])
+    expect(generated.entries[0]?.children.map((e) => e.label)).toEqual(['第一节 背景', '第二章 进阶'])
+  })
+
+  it('append_missing backfills id-less subheadings under file-root chapter entries and is idempotent', () => {
+    const { pkg, texts } = sampleBook()
+    // Existing TOC only links to chapter files without #fragments (very common in EPUBs).
+    const existing: TocEntry[] = [
+      { label: '第一章（手工）', href: 'text/ch1.xhtml', rawHtml: '', children: [] },
+      { label: '第二章（手工）', href: 'text/ch3.xhtml', rawHtml: '', children: [] },
+    ]
+    const first = generateTocFromHeadings(pkg, texts, 'EPUB/nav.xhtml', codec, {
+      levels: [1, 2, 3],
+      injectMissingIds: true,
+      mode: 'append_missing',
+      existingEntries: existing,
+    })
+    // ch1 h1 (headingIndex 0, even with id="toc-1") and ch3 h2 (headingIndex 0) are covered by file roots;
+    // ch1 h2 ("第一节 背景") and ch3 h3 ("2.1 方法") are missing and must be backfilled with injected ids.
+    expect(first.addedCount).toBe(2)
+    expect(first.injectedIdCount).toBe(2)
+    expect(first.entries.map((e) => e.label)).toEqual(['第一章（手工）', '第二章（手工）'])
+    expect(first.entries[0]?.children.map((e) => e.label)).toEqual(['第一节 背景'])
+    expect(first.entries[0]?.children[0]?.href).toBe('text/ch1.xhtml#toc-2')
+    expect(first.entries[1]?.children.map((e) => e.label)).toEqual(['2.1 方法'])
+    expect(first.entries[1]?.children[0]?.href).toBe('text/ch3.xhtml#toc-1')
+
+    const mergedTexts = new Map(texts)
+    for (const [path, xml] of first.updatedChapters) mergedTexts.set(path, xml)
+    expect(findBrokenAnchors(first.entries, 'EPUB/nav.xhtml', mergedTexts)).toEqual([])
+
+    // Running append_missing a second time with updated chapters & TOC adds nothing.
+    const second = generateTocFromHeadings(pkg, mergedTexts, 'EPUB/nav.xhtml', codec, {
+      levels: [1, 2, 3],
+      injectMissingIds: true,
+      mode: 'append_missing',
+      existingEntries: first.entries,
+    })
+    expect(second.addedCount).toBe(0)
+    expect(second.injectedIdCount).toBe(0)
+  })
+
+  it('append_missing nests subheadings under existing chapters even when H1 is not selected', () => {
+    const { pkg, texts } = sampleBook()
+    const existing: TocEntry[] = [
+      { label: '第一章', href: 'text/ch1.xhtml', rawHtml: '', children: [] },
+      { label: '第二章', href: 'text/ch3.xhtml', rawHtml: '', children: [] },
+    ]
+    const generated = generateTocFromHeadings(pkg, texts, 'EPUB/nav.xhtml', codec, {
+      levels: [2, 3],
+      injectMissingIds: true,
+      mode: 'append_missing',
+      existingEntries: existing,
+    })
+    expect(generated.addedCount).toBe(2)
+    expect(generated.entries[0]?.children.map((e) => e.label)).toEqual(['第一节 背景'])
+    expect(generated.entries[1]?.children.map((e) => e.label)).toEqual(['2.1 方法'])
+  })
+
+  it('append_missing inserts missing chapters and sections in reading order and detects wrapper/sibling anchors', () => {
+    const opfXml = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:order</dc:identifier>
+    <dc:title>顺序测试</dc:title>
+    <dc:language>zh-CN</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="text/c2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c3" href="text/c3.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+    <itemref idref="c3"/>
+  </spine>
+</package>`
+    const c1 = `<html xmlns="http://www.w3.org/1999/xhtml"><body>
+      <section id="sec-c1">
+        <h1>第一章</h1>
+        <section id="sec-1-1"><h2>1.1 第一节</h2></section>
+        <a id="sec-1-2"></a><h2>1.2 第二节</h2>
+        <section id="sec-1-3"><h2>1.3 第三节</h2></section>
+      </section>
+    </body></html>`
+    const c2 = `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>第二章</h1></body></html>`
+    const c3 = `<html xmlns="http://www.w3.org/1999/xhtml"><body><section id="sec-c3"><h1>第三章</h1></section></body></html>`
+    const pkg = parsePackage(opfXml, 'EPUB/content.opf', codec.parse)
+    const texts = new Map<string, string>([
+      ['EPUB/content.opf', opfXml],
+      ['EPUB/text/c1.xhtml', c1],
+      ['EPUB/text/c2.xhtml', c2],
+      ['EPUB/text/c3.xhtml', c3],
+    ])
+    const existing: TocEntry[] = [
+      {
+        label: '第一章',
+        href: 'text/c1.xhtml#sec-c1',
+        rawHtml: '',
+        children: [
+          { label: '1.1 第一节', href: 'text/c1.xhtml#sec-1-1', rawHtml: '', children: [] },
+          { label: '1.3 第三节', href: 'text/c1.xhtml#sec-1-3', rawHtml: '', children: [] },
+        ],
+      },
+      { label: '第三章', href: 'text/c3.xhtml#sec-c3', rawHtml: '', children: [] },
+    ]
+
+    const generated = generateTocFromHeadings(pkg, texts, 'EPUB/nav.xhtml', codec, {
+      levels: [1, 2],
+      injectMissingIds: true,
+      mode: 'append_missing',
+      existingEntries: existing,
+    })
+    // Wrapper <section id> entries are recognized as alreadyInToc; only 1.2 (reusing <a id>) and 第二章 are added.
+    expect(generated.addedCount).toBe(2)
+    expect(generated.injectedIdCount).toBe(1)
+    expect(generated.entries.map((e) => e.label)).toEqual(['第一章', '第二章', '第三章'])
+    expect(generated.entries[0]?.children.map((e) => [e.label, e.href])).toEqual([
+      ['1.1 第一节', 'text/c1.xhtml#sec-1-1'],
+      ['1.2 第二节', 'text/c1.xhtml#sec-1-2'],
+      ['1.3 第三节', 'text/c1.xhtml#sec-1-3'],
+    ])
   })
 })
 
@@ -199,6 +323,25 @@ describe('refreshTocLabelsFromHeadings', () => {
     expect(refreshed.entries[1]?.rawHtml).toContain('<math')
   })
 
+  it('extracts heading text rather than full section body for wrapper <section id> and sibling <a id> anchors', () => {
+    const texts = new Map<string, string>([
+      [
+        'EPUB/text/ch1.xhtml',
+        `<html xmlns="http://www.w3.org/1999/xhtml"><body>
+          <section id="sec-1"><h2>新节标题</h2><p>很长的正文内容不应进入目录</p></section>
+          <a id="sec-2"></a><h3>下一节标题</h3><p>正文</p>
+        </body></html>`,
+      ],
+    ])
+    const current: TocEntry[] = [
+      { label: '旧节标题', href: 'text/ch1.xhtml#sec-1', rawHtml: '', children: [] },
+      { label: '旧下一节', href: 'text/ch1.xhtml#sec-2', rawHtml: '', children: [] },
+    ]
+    const refreshed = refreshTocLabelsFromHeadings(current, 'EPUB/nav.xhtml', texts, codec)
+    expect(refreshed.updatedCount).toBe(2)
+    expect(refreshed.entries.map((e) => e.label)).toEqual(['新节标题', '下一节标题'])
+  })
+
   it('round-trips cleanly on the real MathML fixture book', () => {
     const bytes = new Uint8Array(readFileSync(new URL('../../../fixtures/马克思经济学与数理分析.epub', import.meta.url)))
     const { archive, pkg } = openEpub(bytes, codec.parse)
@@ -215,12 +358,19 @@ describe('refreshTocLabelsFromHeadings', () => {
       mode: 'append_missing',
       existingEntries: existing,
     })
-    // Existing MathML entries are preserved verbatim in append_missing mode.
+    // Existing Pandoc <section id> entries are recognized instead of duplicated, and MathML is preserved verbatim.
+    expect(generated.candidates.filter((c) => c.alreadyInToc).length).toBe(176)
+    expect(generated.addedCount).toBe(2)
+    expect(generated.injectedIdCount).toBe(1)
+    expect(generated.entries[1]?.label).toBe('马克思经济学与数理分析')
+    expect(generated.entries[generated.entries.length - 1]?.children.map((c) => c.label)).toEqual(['总资本, 49'])
     const mathEntries = flattenToc(generated.entries).filter(({ entry }) => entry.rawHtml?.includes('<math'))
     expect(mathEntries.length).toBeGreaterThan(0)
-    // Any chapter updated with injected ids still parses cleanly as XML.
-    for (const [, updatedXml] of generated.updatedChapters) {
+    const mergedFiles = new Map(texts)
+    for (const [path, updatedXml] of generated.updatedChapters) {
       expect(() => codec.parse(updatedXml)).not.toThrow()
+      mergedFiles.set(path, updatedXml)
     }
+    expect(findBrokenAnchors(generated.entries, pkg.navPath!, mergedFiles)).toEqual([])
   })
 })

@@ -145,7 +145,7 @@ export function TocGenerateDialog({
       footer={
         <div className="toc-gen-footer">
           <span className="toc-gen-summary">
-            {mode === 'append_missing' ? `将追加 ${actionableCount} 项` : `将生成 ${actionableCount} 项`}
+            {mode === 'append_missing' ? `将补全 ${actionableCount} 项` : `将生成 ${actionableCount} 项`}
             {affectedChapters > 0 ? ` · 写入 ${affectedChapters} 个章节（${injectedCount} 个新锚点）` : ''}
           </span>
           <div className="toc-gen-footer-actions">

@@ -108,7 +108,33 @@ function walkElements(root: Node | null, visit: (element: Element) => void): voi
   }
 }
 
-function findAnchorIdInside(heading: Element): string {
+const WRAPPER_ANCHOR_TAGS = new Set(['section', 'article', 'header', 'hgroup', 'div'])
+
+function previousElementSibling(node: Node): Element | null {
+  let cur = node.previousSibling
+  while (cur) {
+    if (cur.nodeType === 1) return cur as Element
+    cur = cur.previousSibling
+  }
+  return null
+}
+
+function nextElementSibling(node: Node): Element | null {
+  let cur = node.nextSibling
+  while (cur) {
+    if (cur.nodeType === 1) return cur as Element
+    cur = cur.nextSibling
+  }
+  return null
+}
+
+function emptyAnchorId(el: Element): string {
+  if (localTagName(el) !== 'a') return ''
+  if (normalizeText(el.textContent)) return ''
+  return el.getAttribute('id')?.trim() || el.getAttribute('name')?.trim() || ''
+}
+
+function findHeadingAnchorId(heading: Element): string {
   const direct = heading.getAttribute('id')?.trim()
   if (direct) return direct
   let nested = ''
@@ -124,7 +150,31 @@ function findAnchorIdInside(heading: Element): string {
       if (name) nested = name
     }
   })
-  return nested
+  if (nested) return nested
+
+  const prev = previousElementSibling(heading)
+  if (prev) {
+    const anchorId = emptyAnchorId(prev)
+    if (anchorId) return anchorId
+  }
+
+  // Pandoc/EPUB3 and many producers put the section anchor on an enclosing <section id="..."> or
+  // wrapper element whose first content element is this heading.
+  let cur: Element = heading
+  while (cur.parentNode && cur.parentNode.nodeType === 1) {
+    const prevEl = previousElementSibling(cur)
+    if (prevEl && !emptyAnchorId(prevEl)) break
+    const parent = cur.parentNode as Element
+    const parentTag = localTagName(parent)
+    if (parentTag === 'body' || parentTag === 'html') break
+    if (WRAPPER_ANCHOR_TAGS.has(parentTag)) {
+      const parentId = parent.getAttribute('id')?.trim()
+      if (parentId) return parentId
+    }
+    cur = parent
+  }
+
+  return ''
 }
 
 function spineChapterPaths(pkg: EpubPackage): string[] {
@@ -236,7 +286,7 @@ export function scanBookHeadings(
         path,
         level,
         label,
-        id: findAnchorIdInside(el),
+        id: findHeadingAnchorId(el),
         headingIndex: currentIndex,
         ...(span !== undefined ? { line: span.line } : {}),
         ...(metric !== undefined ? { endLine: metric.endLine, charCount: metric.charCount } : {}),
@@ -276,6 +326,190 @@ function buildNestedTree(items: Array<{ level: number; entry: TocEntry }>): TocE
   return root
 }
 
+function mergeMissingIntoToc(
+  existingEntries: TocEntry[],
+  tocDir: string,
+  spineOrder: ReadonlyMap<string, number>,
+  landmarkHeadings: ScannedHeading[],
+  includedCandidates: GeneratedTocCandidate[],
+  minSelectedLevel: number,
+  levelOverrides: Readonly<Record<string, number>>,
+): TocEntry[] {
+  const tree = cloneToc(existingEntries)
+  if (includedCandidates.length === 0) return tree
+
+  const parentListOf = new Map<TocEntry, TocEntry[]>()
+  const existingByKey = new Map<string, TocEntry>()
+  const existingByFileRoot = new Map<string, TocEntry>()
+  const existingByPath = new Map<string, TocEntry>()
+
+  const indexTree = (list: TocEntry[]) => {
+    for (const entry of list) {
+      parentListOf.set(entry, list)
+      if (entry.href) {
+        const key = normalizeTargetKey(tocDir, entry.href)
+        if (key && !existingByKey.has(key)) existingByKey.set(key, entry)
+        const { path, fragment } = splitFragment(entry.href)
+        if (path) {
+          const resolved = resolvePath(tocDir, path)
+          if (!existingByPath.has(resolved)) existingByPath.set(resolved, entry)
+          if (!fragment && !existingByFileRoot.has(resolved)) existingByFileRoot.set(resolved, entry)
+        }
+      }
+      indexTree(entry.children)
+    }
+  }
+  indexTree(tree)
+
+  const matchExistingEntry = (item: ScannedHeading): TocEntry | null => {
+    if (item.headingIndex < 0) {
+      return existingByFileRoot.get(item.path) ?? existingByPath.get(item.path) ?? null
+    }
+    if (item.id) {
+      const exact = existingByKey.get(`${item.path}#${item.id}`)
+      if (exact) return exact
+    }
+    if (item.headingIndex === 0) {
+      return existingByFileRoot.get(item.path) ?? null
+    }
+    return null
+  }
+
+  type MergeNode = {
+    kind: 'existing' | 'new'
+    path: string
+    headingIndex: number
+    level: number
+    entry: TocEntry
+  }
+
+  const includedByKey = new Map<string, GeneratedTocCandidate>()
+  for (const candidate of includedCandidates) includedByKey.set(candidate.key, candidate)
+
+  const stream: MergeNode[] = []
+  const seenKeys = new Set<string>()
+  const matchedExisting = new Set<TocEntry>()
+
+  for (const item of landmarkHeadings) {
+    seenKeys.add(item.key)
+    const included = includedByKey.get(item.key)
+    if (included) {
+      stream.push({
+        kind: 'new',
+        path: included.path,
+        headingIndex: included.headingIndex,
+        level: included.level,
+        entry: {
+          label: included.label,
+          href: included.href,
+          rawHtml: '',
+          children: [],
+        },
+      })
+      continue
+    }
+    const existing = matchExistingEntry(item)
+    if (existing && !matchedExisting.has(existing)) {
+      matchedExisting.add(existing)
+      const effectiveLevel = levelOverrides[item.key] ?? (item.level === 0 ? minSelectedLevel : item.level)
+      stream.push({
+        kind: 'existing',
+        path: item.path,
+        headingIndex: item.headingIndex,
+        level: effectiveLevel,
+        entry: existing,
+      })
+    }
+  }
+
+  for (const candidate of includedCandidates) {
+    if (seenKeys.has(candidate.key)) continue
+    stream.push({
+      kind: 'new',
+      path: candidate.path,
+      headingIndex: candidate.headingIndex,
+      level: candidate.level,
+      entry: {
+        label: candidate.label,
+        href: candidate.href,
+        rawHtml: '',
+        children: [],
+      },
+    })
+  }
+
+  stream.sort((a, b) => {
+    const spineDiff =
+      (spineOrder.get(a.path) ?? Number.MAX_SAFE_INTEGER) - (spineOrder.get(b.path) ?? Number.MAX_SAFE_INTEGER)
+    if (spineDiff !== 0) return spineDiff
+    return a.headingIndex - b.headingIndex
+  })
+
+  const stack: Array<{ level: number; entry: TocEntry }> = []
+  const lastSeenInList = new Map<TocEntry[], TocEntry>()
+
+  for (let i = 0; i < stream.length; i += 1) {
+    const node = stream[i]!
+    let poppedSameLevel: { level: number; entry: TocEntry } | undefined
+    while (stack.length > 0 && (stack[stack.length - 1]?.level ?? 0) >= node.level) {
+      const popped = stack.pop()
+      if (popped && popped.level === node.level) poppedSameLevel = popped
+    }
+
+    if (node.kind === 'existing') {
+      const list = parentListOf.get(node.entry)
+      if (list) lastSeenInList.set(list, node.entry)
+      stack.push({ level: node.level, entry: node.entry })
+      continue
+    }
+
+    const parent = stack[stack.length - 1]
+    let targetList: TocEntry[]
+    if (poppedSameLevel && parentListOf.has(poppedSameLevel.entry)) {
+      targetList = parentListOf.get(poppedSameLevel.entry)!
+    } else if (parent) {
+      targetList = parent.entry.children
+    } else {
+      let upcomingList: TocEntry[] | undefined
+      for (let j = i + 1; j < stream.length; j += 1) {
+        const next = stream[j]!
+        if (next.kind === 'existing' && next.level <= node.level) {
+          upcomingList = parentListOf.get(next.entry)
+          break
+        }
+      }
+      targetList = upcomingList ?? tree
+    }
+
+    const prevInList = lastSeenInList.get(targetList)
+    const prevIdx = prevInList ? targetList.indexOf(prevInList) : -1
+    if (prevIdx >= 0) {
+      targetList.splice(prevIdx + 1, 0, node.entry)
+    } else {
+      let nextIdx = -1
+      for (let j = i + 1; j < stream.length; j += 1) {
+        const next = stream[j]!
+        if (next.level < node.level) break
+        if (next.kind === 'existing') {
+          const idx = targetList.indexOf(next.entry)
+          if (idx >= 0) {
+            nextIdx = idx
+            break
+          }
+        }
+      }
+      if (nextIdx >= 0) targetList.splice(nextIdx, 0, node.entry)
+      else targetList.push(node.entry)
+    }
+
+    parentListOf.set(node.entry, targetList)
+    lastSeenInList.set(targetList, node.entry)
+    stack.push({ level: node.level, entry: node.entry })
+  }
+
+  return tree
+}
+
 /**
  * Generates or supplements a TOC tree from spine chapter headings.
  * Supports arbitrary selected heading levels (collapsing skipped levels cleanly), optional
@@ -305,12 +539,17 @@ export function generateTocFromHeadings(
   const tocDir = dirname(tocPath)
   const existingKeys = new Set<string>()
   const existingFileRoots = new Set<string>()
+  const existingPaths = new Set<string>()
   for (const { entry } of flattenToc(existingEntries)) {
     if (!entry.href) continue
     const key = normalizeTargetKey(tocDir, entry.href)
     if (key) existingKeys.add(key)
     const { path, fragment } = splitFragment(entry.href)
-    if (path && !fragment) existingFileRoots.add(resolvePath(tocDir, path))
+    if (path) {
+      const resolved = resolvePath(tocDir, path)
+      existingPaths.add(resolved)
+      if (!fragment) existingFileRoots.add(resolved)
+    }
   }
 
   const scanned = scanBookHeadings(pkg, texts, codec, { levels, includeUntitledSpine })
@@ -322,9 +561,10 @@ export function generateTocFromHeadings(
   let injectedIdCount = 0
 
   const isAlreadyCovered = (item: ScannedHeading): boolean => {
-    if (item.headingIndex < 0) return existingFileRoots.has(item.path) || existingKeys.has(item.path)
-    if (item.id) return existingKeys.has(`${item.path}#${item.id}`)
-    return existingFileRoots.has(item.path)
+    if (item.headingIndex < 0) return existingPaths.has(item.path)
+    if (item.id && existingKeys.has(`${item.path}#${item.id}`)) return true
+    if (item.headingIndex === 0 && existingFileRoots.has(item.path)) return true
+    return false
   }
 
   // Group chapters that may need ID injection for selected headings.
@@ -403,6 +643,30 @@ export function generateTocFromHeadings(
     return true
   })
 
+  if (mode === 'append_missing') {
+    const spineOrder = new Map<string, number>()
+    spineChapterPaths(pkg).forEach((path, idx) => spineOrder.set(path, idx))
+    const landmarkHeadings =
+      included.length > 0 && existingEntries.length > 0 && levels.length < 6
+        ? scanBookHeadings(pkg, texts, codec, { levels: [1, 2, 3, 4, 5, 6], includeUntitledSpine: false })
+        : scanned
+    return {
+      entries: mergeMissingIntoToc(
+        existingEntries,
+        tocDir,
+        spineOrder,
+        landmarkHeadings,
+        included,
+        minSelectedLevel,
+        levelOverrides,
+      ),
+      addedCount: included.length,
+      injectedIdCount,
+      updatedChapters,
+      candidates,
+    }
+  }
+
   const built = buildNestedTree(
     included.map((candidate) => ({
       level: candidate.level,
@@ -414,16 +678,6 @@ export function generateTocFromHeadings(
       },
     })),
   )
-
-  if (mode === 'append_missing') {
-    return {
-      entries: [...cloneToc(existingEntries), ...built],
-      addedCount: included.length,
-      injectedIdCount,
-      updatedChapters,
-      candidates,
-    }
-  }
 
   return {
     entries: built,
@@ -448,6 +702,34 @@ function findHeadingLabelInDoc(doc: Document, fragment: string): string {
       const id = el.getAttribute('id')?.trim()
       const name = localTagName(el) === 'a' ? el.getAttribute('name')?.trim() : ''
       if (id === decoded || name === decoded) {
+        const tag = localTagName(el)
+        if (/^h[1-6]$/.test(tag)) {
+          const text = normalizeText(el.textContent)
+          if (text) found = text
+          return
+        }
+        if (emptyAnchorId(el)) {
+          const next = nextElementSibling(el)
+          if (next && /^h[1-6]$/.test(localTagName(next))) {
+            const text = normalizeText(next.textContent)
+            if (text) {
+              found = text
+              return
+            }
+          }
+        }
+        let innerHeading = ''
+        walkElements(el, (child) => {
+          if (innerHeading) return
+          if (/^h[1-6]$/.test(localTagName(child))) {
+            const text = normalizeText(child.textContent)
+            if (text) innerHeading = text
+          }
+        })
+        if (innerHeading) {
+          found = innerHeading
+          return
+        }
         const text = normalizeText(el.textContent)
         if (text) found = text
       }
